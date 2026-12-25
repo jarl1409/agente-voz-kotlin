@@ -18,7 +18,9 @@ class NavigationTest : Phone, LlmProvider {
     override fun apps() = installed
     override fun screen() = active
     override fun whatsappContacts(name: String) = contacts?.let { ContactResolver.matches(name, it) }
-    override fun phoneContacts(name: String) = whatsappContacts(name)
+    override fun phoneContacts(name: String) = contacts?.filter {
+        ContactResolver.matches(name, listOf(it.copy(label = it.label.substringBefore(", termina en ")))).isNotEmpty()
+    }
     override fun execute(action: Action, expected: Screen, stillValid: () -> Boolean): Boolean {
         if (expected != active || !stillValid()) return false
         if (action.command.kind == Kind.WHATSAPP_CHAT && action.contacts != whatsappContacts(action.command.target)) return false
@@ -176,5 +178,56 @@ class NavigationTest : Phone, LlmProvider {
             say(request)
             assertEquals(request, expected, actions.last().command.kind)
         }
+    }
+
+    @Test fun duplicatedPhoneRowsShareOneDestination() {
+        val first = Element("Ana", "1")
+        val options = ContactResolver.dialOptions(listOf(first to "+573000001234",
+            first.copy(path = "2") to "+573000001234"))
+        assertEquals(listOf(first), options)
+    }
+
+    @Test fun differentNumbersRequireSelectionAndConfirmation() {
+        val first = Element("Ana", "1")
+        contacts = ContactResolver.dialOptions(listOf(first to "+573000001234",
+            first.copy(path = "2") to "+573000004567"))
+        // La consulta Android filtra el nombre antes de añadir la terminación.
+        val options = contacts!!
+        assertEquals("2", ContactResolver.choose("termina en 567", options)?.path)
+        assertNull(ContactResolver.choose("Ana", options))
+        assertFalse(options.toString().contains("5730000"))
+        assertTrue(say("Llama a Ana").contains("234"))
+        assertTrue(say("la segunda").contains("567"))
+        assertTrue(actions.isEmpty())
+        say("Sí")
+        assertEquals("2", actions.single().id)
+    }
+
+    @Test fun asksForSurnameInsteadOfChoosingAmongMany() {
+        contacts = listOf("López", "García", "Ruiz", "Ortiz").mapIndexed { i, name -> Element("Ana $name", "$i") }
+        assertTrue(say("Llama a Ana").contains("apellido"))
+        assertTrue(say("Ruiz").contains("Ana Ruiz"))
+        assertTrue(actions.isEmpty())
+        say("Sí")
+        assertEquals("2", actions.single().id)
+    }
+
+    @Test fun backVariationsRemainExplicit() {
+        listOf("Quiero volver atrás", "Retrocede", "Ve a la pantalla anterior", "Devuélvete un paso atrás",
+            "Regresa a donde estaba", "Llévame a la página anterior").forEach {
+            assertEquals(it, Kind.BACK, LocalCommandProcessor.parse(it)?.kind)
+        }
+        listOf("No vuelvas atrás", "Vuelve atrás y llama", "Qué significa atrás").forEach {
+            assertNotEquals(Kind.BACK, LocalCommandProcessor.parse(it)?.kind)
+        }
+    }
+
+    @Test fun recognizesOnlyProfileControls() {
+        assertTrue(ActionValidator.isProfileControl("tab_profile", false, ""))
+        assertTrue(ActionValidator.isProfileControl("", true, "Perfil, pestaña 5 de 5"))
+        assertTrue(ActionValidator.isProfileControl("", false, "Profile, tab 5 of 5"))
+        assertFalse(ActionValidator.isProfileControl("", false, "", "Perfil, pestaña 5 de 5"))
+        assertFalse(ActionValidator.isProfileControl("post", false, "Perfil"))
+        assertFalse(ActionValidator.isProfileControl("", true, "Editar perfil"))
     }
 }

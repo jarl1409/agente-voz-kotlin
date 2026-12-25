@@ -19,7 +19,7 @@ interface LlmProvider {
 enum class Phase { IDLE, LISTENING, PROCESSING, WAITING_CLARIFICATION, WAITING_CONFIRMATION, EXECUTING, SPEAKING, ERROR }
 data class Pending(
     val screen: Screen, val expires: Long, val command: Command,
-    val options: List<Element> = emptyList(), val action: Action? = null
+    val options: List<Element> = emptyList(), val action: Action? = null, val refineName: Boolean = false
 )
 class ConversationState {
     var phase = Phase.IDLE
@@ -82,6 +82,16 @@ class AgentOrchestrator(
                 if (local?.kind != Kind.CONFIRM) return incident(Issue.CONFIRMACION_RECHAZADA, "No confirmé la acción. Queda cancelada.")
                 return execute(it, screen, pending.expires, confirmed = true)
             }
+            if (pending.refineName) {
+                val extra = normalize(raw).removePrefix("con ")
+                if (local != null || !ContactResolver.validQuery(extra))
+                    return incident(Issue.CONTACTO_INVALIDO, "Cancelé la búsqueda. Di el nombre completo.")
+                val original = normalize(pending.command.target).split(" ")
+                val refined = (original + extra.split(" ")).distinct().joinToString(" ")
+                if (refined == original.joinToString(" ") || !ContactResolver.validQuery(refined))
+                    return incident(Issue.CONTACTOS_AMBIGUOS, "Necesito otro apellido para distinguirlos.")
+                return contact(pending.command.copy(target = refined), screen, pending.expires)
+            }
             if (pending.command.target.isEmpty() && pending.options.isEmpty()) {
                 val answer = normalize(raw).removePrefix("con ").removePrefix("a ")
                 if (local != null || answer.isBlank() || SafetyManager.forbidden(answer))
@@ -121,7 +131,8 @@ class AgentOrchestrator(
             if (result == null) return Reply("No pude interpretar la solicitud. Prueba con abre WhatsApp, ve a mi perfil de Instagram o ayuda.")
             currentKind = result.kind
             if (!ActionValidator.grounded(result, raw) || (explain && result.kind != Kind.CLARIFY))
-                return incident(Issue.MODELO_NO_COINCIDE, "Dime exactamente qué quieres hacer.")
+                return incident(Issue.MODELO_NO_COINCIDE, if (result.kind == Kind.BACK && !explain)
+                    "Si quieres regresar, di vuelve atrás. Si no, repite tu petición." else "Dime exactamente qué quieres hacer.")
             if (result.kind == Kind.CLARIFY) return Reply(if (explain) "La explicación es: ${result.message}" else "Dime qué aplicación y qué quieres hacer. Por ejemplo, abre el chat de Ana en WhatsApp.")
             result
         }
@@ -194,6 +205,10 @@ class AgentOrchestrator(
     }
 
     private suspend fun resolve(command: Command, options: List<Element>, screen: Screen, deadline: Long = Long.MAX_VALUE): Reply {
+        if (options.size > 3 && command.kind in listOf(Kind.DIAL_CONTACT, Kind.WHATSAPP_CHAT)) {
+            state.pending = Pending(screen, minOf(deadline, now() + 30_000), command, refineName = true)
+            return Reply("Encontré varios contactos. ¿Me dices el apellido o el nombre completo?")
+        }
         if (options.any { it.path == null } || options.size > 3 ||
             options.distinctBy { normalize(it.label) }.size != options.size ||
             options.distinctBy { it.path }.size != options.size)
@@ -211,6 +226,7 @@ class AgentOrchestrator(
             if (!launch.readAfter) return launch
         }
         val deadline = now() + 5000
+        var failure = Issue.PERFIL_AUSENTE
         repeat(16) { index ->
             if (index > 0 || !entered) delay(300)
             if (now() >= deadline) return@repeat
@@ -222,11 +238,19 @@ class AgentOrchestrator(
             entered = true
             state.activeApp = INSTAGRAM
             if (screen.protected) return incident(Issue.PANTALLA_PROTEGIDA, "Instagram muestra una pantalla protegida.")
-            val tab = ActionValidator.profileTab(screen) ?: return@repeat
+            val tab = ActionValidator.profileTab(screen)
+            if (tab == null) {
+                failure = when {
+                    !screen.complete -> Issue.PANTALLA_INCOMPLETA
+                    screen.elements.any { it.profileTab && it.path != null } -> Issue.PERFIL_AMBIGUO
+                    else -> Issue.PERFIL_AUSENTE
+                }
+                return@repeat
+            }
             if (tab.selected) return Reply("Ya estás en tu perfil de Instagram.")
             return select(Command(Kind.PROFILE_TAB), tab, screen, deadline)
         }
-        return incident(Issue.PERFIL_AUSENTE, "No vi la pestaña de perfil. Ve al inicio de Instagram y vuelve a pedírmelo.")
+        return incident(failure, "No pude identificar la pestaña de perfil. Ve al inicio de Instagram y vuelve a pedírmelo.")
     }
 
     private suspend fun select(
@@ -245,8 +269,10 @@ class AgentOrchestrator(
         if (now() >= deadline) return incident(Issue.EXPIRADA, "La solicitud venció.")
         if (SafetyManager.forbidden(action.label) || (screen.protected &&
                 action.command.kind in listOf(Kind.CLICK, Kind.OPEN_CHAT))) return incident(Issue.SEGURIDAD, "Por seguridad no puedo hacer eso.")
+        val historyLabel = if (action.command.kind == Kind.DIAL_CONTACT)
+            action.label.substringBefore(", termina en ") else action.label
         if (state.history.any { (old, time) ->
-                old.command.kind == action.command.kind && normalize(old.label) == normalize(action.label) && now() - time < 3000
+                old.command.kind == action.command.kind && normalize(old.label) == normalize(historyLabel) && now() - time < 3000
             }) return incident(Issue.REPETICION, "Acabo de hacerlo.")
         if (action.command.kind == Kind.OPEN_CHAT && screen.elements.any {
                 it.path == action.id && SafetyManager.sensitiveLabel(it.label)
@@ -262,7 +288,7 @@ class AgentOrchestrator(
                 now() < deadline
             }) return incident(Issue.EJECUCION_RECHAZADA, "La pantalla cambió o no pude realizar la acción.")
         if (state.history.size >= 5) state.history.removeFirst()
-        state.history.addLast(action.copy(contacts = emptyList()) to now())
+        state.history.addLast(action.copy(contacts = emptyList(), label = historyLabel) to now())
         return Reply(when (action.command.kind) {
             Kind.WHATSAPP_CHAT -> "Abriendo el chat de ${action.label} en WhatsApp."
             Kind.PROFILE_TAB -> "Abriendo tu perfil de Instagram."

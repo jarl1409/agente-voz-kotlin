@@ -74,6 +74,11 @@ object LocalCommandProcessor {
     private val missingName = Regex("$REQUEST(?:$OPEN $CHAT(?: (?:de|en) $WA)?|(?:hablar|chatear|conversar) (?:por|en) $WA)")
     private val dial = Regex("$REQUEST(?:llama|llamar|marca|marcar|telefonea)(?: por telefono)?(?: a)?(?: (.+))?")
     private val directions = Regex("(?:como (?:llego|llegar|voy)|llevame|quiero ir|dame la ruta|indicaciones para llegar) (?:a|al) (.+?)(?: en (?:google )?maps)?")
+    private val back = Regex(
+        "$REQUEST(?:(?:volver|vuelve|ir|ve|vamos|regresar|regresa|retrocede|retroceder|devuelvete|devolverte|echate|echar|dar|da|llevarme|llevame)" +
+            "(?: un paso| una pantalla)? (?:hacia atras|atras|para atras|pa tras|a la pantalla anterior|a la pagina anterior|a donde estaba|a lo anterior)" +
+            "|volver|regresar|retroceder|retrocede|regresate|pantalla anterior|pagina anterior|ir para atras)"
+    )
     private val search = Regex("$REQUEST(?:busca|buscame|buscar|ver|pon|ponme|reproduce) (.+?) (?:en|por) (you ?tube|(?:google )?maps)")
     private val searchFirst = Regex("$REQUEST(?:busca|buscame|buscar|pon|ponme|reproduce) en (you ?tube|(?:google )?maps)(?: (.+))?")
     private val system = Regex("$REQUEST(?:$OPEN |consultar |consulta |revisar )?(?:(?:los )?ajustes de |la configuracion de )?(?:el |la |mi |mis |las |los )?(.+)")
@@ -103,6 +108,7 @@ object LocalCommandProcessor {
             .replaceFirst(polite, "").removePrefix("por favor ")
         val prefix = phrases.keys.firstOrNull { request == it || request.startsWith("$it ") }
         val text = if (prefix == null) request else phrases.getValue(prefix) + request.removePrefix(prefix)
+        if (back.matches(text)) return Command(Kind.BACK)
         if (profile.matches(text)) return Command(Kind.INSTAGRAM_PROFILE)
         if (missingName.matches(text)) return Command(Kind.WHATSAPP_CHAT)
         for (pattern in whatsapp) {

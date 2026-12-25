@@ -46,22 +46,32 @@ class VoiceAgentService : AccessibilityService(), Phone {
     override fun whatsappContacts(name: String) = contacts(name, WHATSAPP_MIME)
     override fun phoneContacts(name: String) = contacts(name, PhoneData.CONTENT_ITEM_TYPE)
 
-    // Guardar solo nombre, ID y versión de la fila. Leer el número únicamente tras confirmar.
+    // La comparación de números es local. Solo se conserva la terminación si hay homónimos.
     private fun contacts(name: String, mime: String): List<Element>? {
         if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
         if (!ContactResolver.validQuery(name)) return emptyList()
         val result = mutableListOf<Element>()
-        contentResolver.query(Data.CONTENT_URI, arrayOf(Data._ID, Data.DISPLAY_NAME_PRIMARY, Data.DATA_VERSION),
+        val dial = mime == PhoneData.CONTENT_ITEM_TYPE
+        val numbers = mutableListOf<Pair<Element, String>>()
+        val fields = arrayOf(Data._ID, Data.DISPLAY_NAME_PRIMARY, Data.DATA_VERSION)
+        val projection = if (dial) fields + arrayOf(PhoneData.NORMALIZED_NUMBER, PhoneData.NUMBER) else fields
+        contentResolver.query(Data.CONTENT_URI, projection,
             "${Data.MIMETYPE} = ?", arrayOf(mime), "${Data.DISPLAY_NAME_PRIMARY} ASC, ${Data._ID} ASC")
             ?.use { rows ->
                 while (rows.moveToNext()) {
                     val label = rows.getString(1)?.trim() ?: continue
                     val item = Element(label, rows.getLong(0).toString(), rowVersion = rows.getLong(2))
-                    if (ContactResolver.matches(name, listOf(item)).isNotEmpty()) result += item
-                    if (result.size > 3) break
+                    if (ContactResolver.matches(name, listOf(item)).isEmpty()) continue
+                    if (dial) {
+                        val number = rows.getString(3)?.takeIf { it.isNotBlank() } ?: rows.getString(4).orEmpty()
+                        numbers += item to number.replace(Regex("[() .-]"), "")
+                    } else {
+                        result += item
+                        if (result.size > 3) break
+                    }
                 }
             } ?: return null
-        return result
+        return if (dial) ContactResolver.dialOptions(numbers) else result
     }
 
     private fun contactIntent(action: Action): Intent? {
@@ -139,8 +149,11 @@ class VoiceAgentService : AccessibilityService(), Phone {
             val visible = node.isVisibleToUser
             val enabled = node.isEnabled && visible && !node.isEditable && !node.isPassword
             val button = if (!enabled) null else if (node.isClickable) key else parent
-            val resource = if (instagram) node.viewIdResourceName.orEmpty() else ""
-            val tabs = inTabs || resource == "$INSTAGRAM:id/tab_bar" || resource == "$INSTAGRAM:id/tab_bar_container"
+            val resource = if (instagram) node.viewIdResourceName.orEmpty().substringAfter("$INSTAGRAM:id/", "") else ""
+            val tabs = inTabs || (instagram && (resource in setOf(
+                "tab_bar", "tab_bar_container", "bottom_tab_bar", "bottom_navigation", "bottom_navigation_view",
+                "tab_bar_layout", "navigation_bar"
+            ) || node.className?.toString() in setOf("android.widget.TabWidget", "com.google.android.material.tabs.TabLayout")))
             if (button == key && key == path) selected = AccessibilityNodeInfo.obtain(node)
             if (visible) {
                 val rect = Rect().also(node::getBoundsInScreen).flattenToString()
@@ -150,9 +163,7 @@ class VoiceAgentService : AccessibilityService(), Phone {
                 // Incluir cambios de borrador sin conservar el texto de campos editables.
                 digest.update("$key:$rect:${node.viewIdResourceName}:$button:${node.isChecked}:${text.length}:$text:$description".toByteArray())
                 val isProfile = instagram && node.packageName?.toString() == INSTAGRAM && button != null &&
-                    (resource == "$INSTAGRAM:id/profile_tab" || (tabs &&
-                        (resource == "$INSTAGRAM:id/tab_avatar" ||
-                            normalize(description) in setOf("perfil", "mi perfil", "tu perfil", "profile", "your profile"))))
+                    ActionValidator.isProfileControl(resource, tabs, description, text)
                 val label = if (isProfile) "Perfil" else text.ifEmpty { description }
                 if (!node.isPassword && !node.isEditable && label.isNotEmpty()) {
                     labels += Element(label.take(150), button?.takeIf { label.length <= 100 }, rect, isProfile, node.isSelected)

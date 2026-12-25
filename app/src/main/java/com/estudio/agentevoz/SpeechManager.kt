@@ -69,7 +69,9 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
         if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) fail(Issue.SINTESIS, "Falló la voz.")
     }
 
-    fun listen() {
+    fun listen() = startListening(retried = false)
+
+    private fun startListening(retried: Boolean) {
         stop()
         if (!ready) return fail(Issue.SINTESIS, "Espera a que esté disponible la voz en español.")
         val id = generation
@@ -93,11 +95,18 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
                 override fun onError(error: Int) {
                     if (id != generation) return
+                    if (source == Issue.RECONOCIMIENTO_LOCAL && !retried &&
+                        error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED) {
+                        stop()
+                        val retry = generation
+                        main.postDelayed({ if (generation == retry) startListening(retried = true) }, 650)
+                        return
+                    }
                     if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                         error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
                         if (language < languages.lastIndex) {
                             language++
-                            return listen()
+                            return startListening(retried)
                         }
                     }
                     if (local && !strict && !fallback && error in setOf(
@@ -110,7 +119,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
                         language = 0
                         stop()
                         val retry = generation
-                        main.postDelayed({ if (generation == retry) listen() }, 350)
+                        main.postDelayed({ if (generation == retry) startListening(retried) }, 350)
                         return
                     }
                     stop()

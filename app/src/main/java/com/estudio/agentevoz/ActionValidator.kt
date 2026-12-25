@@ -31,6 +31,18 @@ data class Action(
 )
 
 object ContactResolver {
+    // Los números completos solo se usan en esta consulta, nunca en estado ni diagnóstico.
+    fun dialOptions(records: List<Pair<Element, String>>): List<Element> {
+        val unique = records.distinctBy { (item, number) ->
+            normalize(item.label) to number.ifBlank { "fila:${item.path}" }
+        }
+        val repeated = unique.groupingBy { normalize(it.first.label) }.eachCount()
+        return unique.map { (item, number) ->
+            if (repeated[normalize(item.label)] == 1 || !number.matches(Regex("\\+?[0-9]{5,15}"))) item
+            else item.copy(label = "${item.label}, termina en ${number.takeLast(3)}")
+        }
+    }
+
     fun validQuery(value: String) = value.length in 1..70 && name.matches(normalize(value)) &&
         !Regex("\\b(no|ni|nunca|luego|despues|tambien|o|y|pero|cancela)\\b").containsMatchIn(normalize(value)) &&
         !SafetyManager.forbidden(value) && !SafetyManager.sensitiveLabel(value)
@@ -47,7 +59,11 @@ object ContactResolver {
         "la primera", "el primero", "primera", "uno" -> options.getOrNull(0)
         "la segunda", "el segundo", "segunda", "dos" -> options.getOrNull(1)
         "la tercera", "el tercero", "tercera", "tres" -> options.getOrNull(2)
-        else -> matches(answer, options).singleOrNull()
+        else -> {
+            val suffix = normalize(answer).removePrefix("el que termina en ").removePrefix("termina en ").replace(" ", "")
+            if (suffix.matches(Regex("[0-9]{3}"))) options.singleOrNull { it.label.endsWith(", termina en $suffix") }
+            else matches(answer, options).singleOrNull()
+        }
     }
 }
 
@@ -71,6 +87,17 @@ object SafetyManager {
 }
 
 object ActionValidator {
+    private val profileDescription = Regex(
+        "(?:perfil|mi perfil|tu perfil|profile|your profile|foto del perfil|foto de perfil)" +
+            "(?: (?:pestana|tab))?(?: \\d+ (?:de|of) \\d+)?(?: seleccionado| seleccionada| selected)?"
+    )
+    private val explicitTab = Regex("(?:perfil|mi perfil|tu perfil|profile|your profile) (?:pestana|tab) [1-6] (?:de|of) [3-6](?: seleccionado| seleccionada| selected)?")
+    fun isProfileControl(resource: String, tabs: Boolean, description: String, text: String = ""): Boolean {
+        if (resource in setOf("profile_tab", "profile_tab_button", "tab_profile")) return true
+        if (explicitTab.matches(normalize(description))) return true
+        return tabs && (resource in setOf("tab_avatar", "profile_tab_avatar") ||
+            profileDescription.matches(normalize(description.ifBlank { text })))
+    }
     fun profileTab(screen: Screen): Element? {
         if (screen.app != INSTAGRAM || screen.protected || !screen.complete) return null
         return screen.elements.filter { it.profileTab && it.path != null }.distinctBy { it.path }.singleOrNull()
