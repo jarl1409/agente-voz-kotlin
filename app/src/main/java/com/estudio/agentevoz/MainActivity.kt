@@ -95,8 +95,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun ensureMicPermission(): Boolean {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         ) {
             return true
         }
@@ -117,8 +117,8 @@ class MainActivity : AppCompatActivity() {
         tvAccessibility.text = "Accesibilidad: " +
             if (VoiceAgentService.isRunning) "ACTIVA" else "NO ACTIVA"
 
-        val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
+        val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         tvMic.text = "Micrófono: " + if (micGranted) "PERMITIDO" else "SIN PERMISO"
 
         tvOverlay.text = "Superposición: " +
