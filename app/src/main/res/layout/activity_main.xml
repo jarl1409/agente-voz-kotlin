@@ -43,7 +43,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:hint="URL base del LLM (ej. https://api.openai.com/v1)"
+            android:hint="URL base de OpenCode Go"
             android:inputType="textUri" />
 
         <EditText
@@ -53,6 +53,30 @@
             android:layout_marginTop="8dp"
             android:hint="API key"
             android:inputType="textPassword" />
+
+        <EditText
+            android:id="@+id/et_model"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="Modelo (ID exacto de OpenCode Go)"
+            android:inputType="textNoSuggestions" />
+
+        <Button
+            android:id="@+id/btn_connection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Probar conexión con OpenCode Go" />
+
+        <TextView
+            android:id="@+id/tv_connection_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:accessibilityLiveRegion="polite"
+            android:text="Conexión sin probar"
+            android:textSize="16sp" />
 
         <Button
             android:id="@+id/btn_accessibility"

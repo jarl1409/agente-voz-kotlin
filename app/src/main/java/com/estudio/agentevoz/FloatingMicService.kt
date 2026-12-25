@@ -13,9 +13,13 @@ import android.os.IBinder
 import android.provider.Settings
 import android.view.Gravity
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.WindowManager
+import android.view.View
+import android.view.ViewConfiguration
 import android.widget.ImageView
 import android.widget.Toast
+import kotlin.math.abs
 
 class FloatingMicService : Service() {
 
@@ -54,9 +58,12 @@ class FloatingMicService : Service() {
         speech?.initTts()
 
         val prefs = getSharedPreferences("agente_voz", Context.MODE_PRIVATE)
-        val baseUrl = prefs.getString("base_url", "") ?: ""
+        val baseUrl = prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL)
+            ?: LlmClient.DEFAULT_BASE_URL
         val apiKey = prefs.getString("api_key", "") ?: ""
-        val llm = LlmClient(baseUrl, apiKey)
+        val model = prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: LlmClient.DEFAULT_MODEL
+        val sessionId = LlmClient.getOrCreateSessionId(this)
+        val llm = LlmClient(baseUrl, apiKey, model, sessionId)
         orchestrator = AgentOrchestrator(this, speech!!, llm)
 
         speech?.onResult = { text ->
@@ -79,6 +86,7 @@ class FloatingMicService : Service() {
             return
         }
         val view = LayoutInflater.from(this).inflate(R.layout.overlay_mic_button, null)
+        val prefs = getSharedPreferences("agente_voz", Context.MODE_PRIVATE)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -90,11 +98,10 @@ class FloatingMicService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.END or Gravity.BOTTOM
-            x = 30
-            y = 120
+            gravity = Gravity.END or Gravity.TOP
+            x = prefs.getInt("mic_x", 24)
+            y = prefs.getInt("mic_y", 160)
         }
-
         val mic: ImageView = view.findViewById(R.id.iv_mic)
         mic.setOnClickListener {
             if (listening) {
@@ -108,8 +115,62 @@ class FloatingMicService : Service() {
             }
         }
 
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = params.x
+        var startY = params.y
+        var dragged = false
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        mic.setOnTouchListener { touchedView, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val deltaX = event.rawX - downRawX
+                    val deltaY = event.rawY - downRawY
+                    if (!dragged && (abs(deltaX) > touchSlop || abs(deltaY) > touchSlop)) {
+                        dragged = true
+                    }
+                    if (dragged) {
+                        params.x = (startX - deltaX.toInt()).coerceAtLeast(0)
+                        params.y = (startY + deltaY.toInt()).coerceAtLeast(0)
+                        clampOverlayPosition(params, view)
+                        windowManager.updateViewLayout(view, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragged) {
+                        prefs.edit().putInt("mic_x", params.x).putInt("mic_y", params.y).apply()
+                    } else {
+                        touchedView.performClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> true
+                else -> true
+            }
+        }
+
         windowManager.addView(view, params)
         overlayView = view
+        view.post {
+            clampOverlayPosition(params, view)
+            windowManager.updateViewLayout(view, params)
+        }
+    }
+
+    private fun clampOverlayPosition(params: WindowManager.LayoutParams, view: View) {
+        val screenWidth = resources.displayMetrics.widthPixels
+        val screenHeight = resources.displayMetrics.heightPixels
+        params.x = params.x.coerceIn(0, (screenWidth - view.width).coerceAtLeast(0))
+        params.y = params.y.coerceIn(0, (screenHeight - view.height).coerceAtLeast(0))
     }
 
     private fun setMicVisual(active: Boolean) {
