@@ -104,6 +104,12 @@
             android:text="Abrir Ajustes de Accesibilidad" />
 
         <Button
+            android:id="@+id/btn_contacts"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Permitir contactos para WhatsApp y llamadas" />
+
+        <Button
             android:id="@+id/btn_test"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

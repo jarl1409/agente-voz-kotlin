@@ -67,6 +67,11 @@ class MainActivity : AppCompatActivity() {
                 tvConnectionStatus.text = "Permiso de voz cambiado. Activa de nuevo el micrófono."
             }
             btnAccessibility.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            btnContacts.setOnClickListener {
+                if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                } else requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), 101)
+            }
             btnTest.setOnClickListener {
                 if (!mic()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 100)
                 FloatingMicService.stop(this@MainActivity)
@@ -170,6 +175,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatus() = with(ui) {
+        btnContacts.text = if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED)
+            "Contactos permitidos · Administrar" else "Permitir contactos para WhatsApp y llamadas"
         tvAccessibilityStatus.text = "Accesibilidad: " + if (VoiceAgentService.isRunning) "ACTIVA" else "NO ACTIVA"
         tvMicStatus.text = "Micrófono: " + if (mic()) "PERMITIDO" else "SIN PERMISO"
         tvOverlayStatus.text = "Superposición: " + if (Settings.canDrawOverlays(this@MainActivity)) "PERMITIDA" else "NO PERMITIDA"

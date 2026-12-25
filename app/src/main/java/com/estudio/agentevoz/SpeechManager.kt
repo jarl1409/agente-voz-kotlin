@@ -58,7 +58,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
             }
             @Suppress("OVERRIDE_DEPRECATION")
             override fun onError(utteranceId: String?) {
-                main.post { if (utteranceId == id && generation.toString() == id) onError("Falló la voz.") }
+                main.post { if (utteranceId == id && generation.toString() == id) this@SpeechManager.onError("Falló la voz.") }
             }
         })
         if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) onError("Falló la voz.")
@@ -93,15 +93,28 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
                             language++
                             return listen()
                         }
-                        if (local && !strict && !fallback) {
-                            fallback = true
-                            language = 0
-                            return listen()
-                        }
+                    }
+                    if (local && !strict && !fallback && error in setOf(
+                            SpeechRecognizer.ERROR_CLIENT, SpeechRecognizer.ERROR_SERVER,
+                            SpeechRecognizer.ERROR_SERVER_DISCONNECTED, SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, SpeechRecognizer.ERROR_NETWORK,
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                        )) {
+                        fallback = true
+                        language = 0
+                        stop()
+                        val retry = generation
+                        main.postDelayed({ if (generation == retry) listen() }, 350)
+                        return
                     }
                     stop()
                     this@SpeechManager.onError(when (error) {
-                        6, 7 -> "No entendí. Toca el micrófono para repetir."
+                        1, 2 -> "Falló la red del reconocimiento de voz. Comprueba el español sin conexión."
+                        3 -> "No pude grabar. Revisa el acceso al micrófono."
+                        4, 5, 11 -> "Falló el reconocimiento de Android ($error). Revisa el servicio de voz y el idioma."
+                        6, 7 -> "No escuché bien. Toca el micrófono para repetir."
+                        8 -> "El micrófono está ocupado. Cierra otras aplicaciones de voz."
+                        9 -> "Falta permiso de micrófono."
                         12, 13 -> "Descarga español para reconocimiento sin conexión."
                         else -> "Error de voz ($error)."
                     })
@@ -116,7 +129,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
             engine.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, languages[language])
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, strict || (local && !fallback))
             })
         } catch (_: RuntimeException) {
             stop()

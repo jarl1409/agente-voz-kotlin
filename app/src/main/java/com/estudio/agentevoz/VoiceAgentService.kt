@@ -1,8 +1,18 @@
 package com.estudio.agentevoz
 
 import android.accessibilityservice.AccessibilityService
+import android.Manifest
+import android.content.ContentUris
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Rect
+import android.net.Uri
+import android.app.SearchManager
+import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.ContactsContract.CommonDataKinds.Phone as PhoneData
+import android.provider.ContactsContract.Data
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.security.MessageDigest
@@ -10,6 +20,7 @@ import java.security.MessageDigest
 @Suppress("DEPRECATION")
 class VoiceAgentService : AccessibilityService(), Phone {
     companion object {
+        private const val WHATSAPP_MIME = "vnd.android.cursor.item/vnd.com.whatsapp.profile"
         @Volatile var instance: VoiceAgentService? = null
             private set
         val isRunning get() = instance != null
@@ -32,25 +43,83 @@ class VoiceAgentService : AccessibilityService(), Phone {
 
     override fun screen() = inspect(null) { snapshot, _ -> snapshot }
 
+    override fun whatsappContacts(name: String) = contacts(name, WHATSAPP_MIME)
+    override fun phoneContacts(name: String) = contacts(name, PhoneData.CONTENT_ITEM_TYPE)
+
+    // Guardar solo nombre, ID y versión de la fila. Leer el número únicamente tras confirmar.
+    private fun contacts(name: String, mime: String): List<Element>? {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+        if (!ContactResolver.validQuery(name)) return emptyList()
+        val result = mutableListOf<Element>()
+        contentResolver.query(Data.CONTENT_URI, arrayOf(Data._ID, Data.DISPLAY_NAME_PRIMARY, Data.DATA_VERSION),
+            "${Data.MIMETYPE} = ?", arrayOf(mime), "${Data.DISPLAY_NAME_PRIMARY} ASC, ${Data._ID} ASC")
+            ?.use { rows ->
+                while (rows.moveToNext()) {
+                    val label = rows.getString(1)?.trim() ?: continue
+                    val item = Element(label, rows.getLong(0).toString(), rowVersion = rows.getLong(2))
+                    if (ContactResolver.matches(name, listOf(item)).isNotEmpty()) result += item
+                    if (result.size > 3) break
+                }
+            } ?: return null
+        return result
+    }
+
+    private fun contactIntent(action: Action): Intent? {
+        val id = action.id.toLongOrNull() ?: return null
+        val chat = action.command.kind == Kind.WHATSAPP_CHAT
+        val mime = if (chat) WHATSAPP_MIME else PhoneData.CONTENT_ITEM_TYPE
+        val current = contacts(action.command.target, mime) ?: return null
+        if (current != action.contacts) return null
+        val item = current.singleOrNull { it.path == action.id && it.label == action.label } ?: return null
+        val uri = ContentUris.withAppendedId(Data.CONTENT_URI, id)
+        if (chat) return Intent(Intent.ACTION_VIEW).setPackage(WHATSAPP).setDataAndType(uri, mime)
+        val number = contentResolver.query(uri, arrayOf(PhoneData.NUMBER, Data.MIMETYPE, Data.DATA_VERSION),
+            null, null, null)?.use {
+            if (it.moveToFirst() && it.getString(1) == mime && it.getLong(2) == item.rowVersion)
+                it.getString(0) else null
+        } ?: return null
+        val digits = number.replace(Regex("[() .-]"), "")
+        if (!digits.matches(Regex("\\+?[0-9]{5,15}"))) return null
+        return Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", digits, null))
+    }
+
+    private fun destination(action: Action): Intent? = when (action.command.kind) {
+        Kind.OPEN_APP -> packageManager.getLaunchIntentForPackage(action.id)
+        Kind.WHATSAPP_CHAT, Kind.DIAL_CONTACT -> contactIntent(action)
+        Kind.YOUTUBE_SEARCH -> Intent(Intent.ACTION_SEARCH).setPackage("com.google.android.youtube")
+            .putExtra(SearchManager.QUERY, action.command.target)
+        Kind.DIRECTIONS -> Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/dir/")
+            .buildUpon().appendQueryParameter("api", "1").appendQueryParameter("destination", action.command.target).build())
+            .setPackage("com.google.android.apps.maps")
+        Kind.MAP_SEARCH -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(action.command.target)}"))
+            .setPackage("com.google.android.apps.maps")
+        Kind.CALENDAR -> Intent(Intent.ACTION_VIEW, ContentUris.withAppendedId(
+            CalendarContract.CONTENT_URI.buildUpon().appendPath("time").build(), System.currentTimeMillis()))
+        Kind.ALARMS -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
+        Kind.WIFI -> Intent(Settings.ACTION_WIFI_SETTINGS)
+        Kind.BLUETOOTH -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+        Kind.SOUND -> Intent(Settings.ACTION_SOUND_SETTINGS)
+        Kind.DISPLAY -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
+        else -> null
+    }
+
     override fun execute(action: Action, expected: Screen, stillValid: () -> Boolean): Boolean {
-        val launch = if (action.command.kind == Kind.OPEN_APP) {
-            packageManager.getLaunchIntentForPackage(action.id)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ?: return false
-        } else null
+        val launch = destination(action)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return inspect(action.id) { current, button ->
             if (instance !== this || !ActionValidator.unchanged(expected, current) || !stillValid()) return@inspect false
             when (action.command.kind) {
                 Kind.BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
                 Kind.HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
-                Kind.OPEN_APP -> if (current.app == action.id) false else {
-                    startActivity(requireNotNull(launch))
-                    true
-                }
-                Kind.OPEN_CHAT, Kind.CLICK -> current.complete && !current.protected &&
+                Kind.PROFILE_TAB, Kind.OPEN_CHAT, Kind.CLICK -> current.complete && !current.protected &&
+                    (action.command.kind != Kind.PROFILE_TAB || ActionValidator.profileTab(current)?.path == action.id) &&
                     current.elements.any { it.path == action.id && it.label == action.label } &&
                     button != null && button.refresh() && button.isVisibleToUser && button.isEnabled &&
                     button.isClickable && stillValid() && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                else -> false
+                else -> if (launch == null || (action.command.kind == Kind.OPEN_APP && current.app == action.id)) false
+                    else try {
+                        startActivity(launch)
+                        true
+                    } catch (_: android.content.ActivityNotFoundException) { false }
             }
         } ?: false
     }
@@ -63,12 +132,15 @@ class VoiceAgentService : AccessibilityService(), Phone {
         var selected: AccessibilityNodeInfo? = null
         var protected = false
         var complete = true
-        var budget = 220
+        val instagram = root.packageName?.toString() == INSTAGRAM
+        var budget = if (instagram) 450 else 220
         val digest = MessageDigest.getInstance("SHA-256")
-        fun walk(node: AccessibilityNodeInfo, key: String, parent: String?, depth: Int) {
+        fun walk(node: AccessibilityNodeInfo, key: String, parent: String?, depth: Int, inTabs: Boolean = false) {
             val visible = node.isVisibleToUser
             val enabled = node.isEnabled && visible && !node.isEditable && !node.isPassword
             val button = if (!enabled) null else if (node.isClickable) key else parent
+            val resource = if (instagram) node.viewIdResourceName.orEmpty() else ""
+            val tabs = inTabs || resource == "$INSTAGRAM:id/tab_bar" || resource == "$INSTAGRAM:id/tab_bar_container"
             if (button == key && key == path) selected = AccessibilityNodeInfo.obtain(node)
             if (visible) {
                 val rect = Rect().also(node::getBoundsInScreen).flattenToString()
@@ -77,9 +149,13 @@ class VoiceAgentService : AccessibilityService(), Phone {
                 if (node.isPassword || SafetyManager.forbidden("$text $description")) protected = true
                 // Incluir cambios de borrador sin conservar el texto de campos editables.
                 digest.update("$key:$rect:${node.viewIdResourceName}:$button:${node.isChecked}:${text.length}:$text:$description".toByteArray())
-                val label = text.ifEmpty { description }
+                val isProfile = instagram && node.packageName?.toString() == INSTAGRAM && button != null &&
+                    (resource == "$INSTAGRAM:id/profile_tab" || (tabs &&
+                        (resource == "$INSTAGRAM:id/tab_avatar" ||
+                            normalize(description) in setOf("perfil", "mi perfil", "tu perfil", "profile", "your profile"))))
+                val label = if (isProfile) "Perfil" else text.ifEmpty { description }
                 if (!node.isPassword && !node.isEditable && label.isNotEmpty()) {
-                    labels += Element(label.take(150), button?.takeIf { label.length <= 100 }, rect)
+                    labels += Element(label.take(150), button?.takeIf { label.length <= 100 }, rect, isProfile, node.isSelected)
                 }
             }
             for (i in 0 until node.childCount) {
@@ -89,7 +165,7 @@ class VoiceAgentService : AccessibilityService(), Phone {
                 }
                 val child = node.getChild(i)
                 if (child == null) complete = false
-                else try { walk(child, "$key/$i", button, depth + 1) } finally { child.recycle() }
+                else try { walk(child, "$key/$i", button, depth + 1, tabs) } finally { child.recycle() }
             }
         }
         return try {

@@ -1,6 +1,11 @@
 package com.estudio.agentevoz
 
-data class Element(val label: String, val path: String? = null, val position: String = "")
+const val INSTAGRAM = "com.instagram.android"
+const val WHATSAPP = "com.whatsapp"
+data class Element(
+    val label: String, val path: String? = null, val position: String = "",
+    val profileTab: Boolean = false, val selected: Boolean = false, val rowVersion: Long = 0
+)
 data class Screen(
     val app: String,
     val window: Int,
@@ -20,9 +25,15 @@ data class Screen(
 }
 
 data class App(val label: String, val packageName: String)
-data class Action(val command: Command, val id: String = "", val label: String = command.target)
+data class Action(
+    val command: Command, val id: String = "", val label: String = command.target,
+    val contacts: List<Element> = emptyList()
+)
 
 object ContactResolver {
+    fun validQuery(value: String) = value.length in 1..70 && name.matches(normalize(value)) &&
+        !Regex("\\b(no|ni|nunca|luego|despues|tambien|o|y|pero|cancela)\\b").containsMatchIn(normalize(value)) &&
+        !SafetyManager.forbidden(value) && !SafetyManager.sensitiveLabel(value)
     private val name = Regex("[\\p{L}]+(?: [\\p{L}]+){0,5}")
     fun matches(query: String, options: List<Element>): List<Element> {
         val words = normalize(query).split(" ")
@@ -49,10 +60,21 @@ object SafetyManager {
         return blocked.containsMatchIn(normalized) || financial.containsMatchIn(normalized)
     }
     fun sensitiveLabel(label: String) = sensitive.containsMatchIn(normalize(label))
-    fun needsConfirmation(action: Action) = action.command.kind == Kind.CLICK || sensitiveLabel(action.label)
+    fun confirmation(action: Action): String? = when (action.command.kind) {
+        Kind.DIAL_CONTACT -> "¿Preparo una llamada de teléfono a ${action.label}? Tendrás que pulsar llamar."
+        Kind.DIRECTIONS -> "¿Quieres consultar en Google Maps la ruta a ${action.label}?"
+        Kind.MAP_SEARCH -> "¿Busco ${action.label} en Google Maps?"
+        Kind.YOUTUBE_SEARCH -> "¿Busco ${action.label} en YouTube?"
+        Kind.CLICK -> "¿Confirmas que quieres activar ${action.label}?"
+        else -> if (sensitiveLabel(action.label)) "¿Confirmas que quieres activar ${action.label}?" else null
+    }
 }
 
 object ActionValidator {
+    fun profileTab(screen: Screen): Element? {
+        if (screen.app != INSTAGRAM || screen.protected || !screen.complete) return null
+        return screen.elements.filter { it.profileTab && it.path != null }.distinctBy { it.path }.singleOrNull()
+    }
     // El modelo puede clasificar una orden indirecta, pero nunca aportar su destino.
     fun grounded(command: Command, raw: String): Boolean {
         val text = normalize(raw)
