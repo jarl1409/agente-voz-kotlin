@@ -39,6 +39,10 @@ controla el teléfono de forma segura mediante un cerebro LLM.
 3. Si la acción es delicada (`needs_confirmation` o palabra de riesgo: pagar,
    transferir, borrar, enviar, comprar, contraseña, banco), pide confirmación oral
    ("sí"/"confirmar") antes de ejecutar.
+4. Después de abrir una app, pulsar, volver o ir al inicio, lee el título y hasta dos
+   botones para orientar a la persona. Si no encuentra una app, propone hasta tres
+   aplicaciones instaladas que podrían corresponder. Di **"ayuda"** para escuchar
+   los comandos disponibles.
 
 ## Probar con un endpoint local (mock)
 Sin gastar API real, levanta un servidor HTTP local que responda el JSON esperado

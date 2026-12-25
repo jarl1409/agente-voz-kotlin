@@ -3,6 +3,8 @@ package com.estudio.agentevoz
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import java.text.Normalizer
+import java.util.Locale
 
 class AgentOrchestrator(
     private val context: Context,
@@ -18,16 +20,23 @@ class AgentOrchestrator(
         "contraseña", "banco", "cuenta", "dinero", "pago"
     )
 
+    private val helpText = "Puedes pedirme abrir una aplicación por su nombre, pulsar un botón, " +
+        "volver atrás o ir al inicio. También puedes preguntarme qué aparece en la pantalla. " +
+        "Di ayuda cuando quieras."
+
     fun onUserSpoke(intent: String) {
         val trimmed = intent.trim().lowercase()
+
+        if (isHelpRequest(trimmed)) {
+            pendingAction = null
+            speech.speak(helpText) { speech.listen() }
+            return
+        }
 
         if (pendingAction != null && isConfirmation(trimmed)) {
             val action = pendingAction!!
             pendingAction = null
-            speech.speak("Voy a ${actionText(action)}.") {
-                execute(action)
-                speech.listen()
-            }
+            speech.speak("Voy a ${actionText(action)}.") { afterAction(action) }
             return
         }
         if (pendingAction != null && isCancellation(trimmed)) {
@@ -52,28 +61,83 @@ class AgentOrchestrator(
             pendingAction = result
             speech.speak("${result.say} ¿Confirmo que lo haga?") { speech.listen() }
         } else {
-            speech.speak(result.say) {
-                execute(result)
-                speech.listen()
-            }
+            speech.speak(result.say) { afterAction(result) }
         }
     }
 
-    private fun execute(action: LlmAction) {
+    private data class ActionOutcome(
+        val readScreen: Boolean,
+        val message: String? = null
+    )
+
+    private fun afterAction(action: LlmAction) {
+        mainHandler.post {
+            val outcome = performAction(action)
+            if (!outcome.readScreen) {
+                val message = outcome.message
+                if (message.isNullOrBlank()) {
+                    speech.listen()
+                } else {
+                    speech.speak(message) { speech.listen() }
+                }
+                return@post
+            }
+
+            // Deja tiempo a la app destino para terminar su transición de pantalla.
+            mainHandler.postDelayed({
+                val summary = VoiceAgentService.instance?.getSpeakableSummary()
+                    ?: "No pude leer la pantalla nueva."
+                val spoken = listOfNotNull(outcome.message, summary)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+                speech.speak(spoken) { speech.listen() }
+            }, 650)
+        }
+    }
+
+    private fun performAction(action: LlmAction): ActionOutcome {
         val service = VoiceAgentService.instance
         when (action.action) {
             "click" -> {
                 val ok = service?.clickByText(action.target) ?: false
-                if (!ok) speech.speak("No encontré el elemento para pulsar.")
+                return if (ok) {
+                    ActionOutcome(readScreen = true)
+                } else {
+                    ActionOutcome(false, "No encontré el elemento ${action.target} para pulsar.")
+                }
             }
-            "back" -> service?.goBack()
-            "home" -> service?.goHome()
+            "back" -> {
+                val ok = service?.goBack() ?: false
+                return if (ok) ActionOutcome(true) else ActionOutcome(false, "No pude volver atrás.")
+            }
+            "home" -> {
+                val ok = service?.goHome() ?: false
+                return if (ok) ActionOutcome(true) else ActionOutcome(false, "No pude ir al inicio.")
+            }
             "open_app" -> {
-                val ok = service?.openAppByName(context, action.target) ?: false
-                if (!ok) speech.speak("No encontré la aplicación ${action.target}.")
+                val result = service?.openAppByName(context, action.target)
+                    ?: return ActionOutcome(false, "No tengo acceso para abrir aplicaciones.")
+                if (result.opened) return ActionOutcome(readScreen = true)
+
+                val suggestions = result.suggestions
+                val message = if (suggestions.isEmpty()) {
+                    "No encontré la aplicación ${result.requestedName}. Di el nombre tal como aparece en el teléfono."
+                } else {
+                    "No encontré ${result.requestedName}. Algunas aplicaciones que puedes abrir son: " +
+                        suggestions.joinToString(", ") + "."
+                }
+                return ActionOutcome(false, message)
             }
-            else -> Unit
+            else -> return ActionOutcome(readScreen = false)
         }
+    }
+
+    private fun isHelpRequest(text: String): Boolean {
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+            .lowercase(Locale.ROOT)
+        return normalized.contains("ayuda") || normalized.contains("ayudame") ||
+            normalized.contains("que puedes hacer") || normalized == "comandos"
     }
 
     private fun isConfirmation(text: String): Boolean =
