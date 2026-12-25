@@ -25,6 +25,11 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
     var onResult: (String) -> Unit = {}
     var onError: (String) -> Unit = {}
 
+    private fun fail(issue: Issue, message: String, code: Int? = null) {
+        Diagnostics.incidents.record(issue, code = code)
+        onError(message)
+    }
+
     fun initTts(onReady: () -> Unit = {}) {
         tts = TextToSpeech(context) { status ->
             main.post {
@@ -41,7 +46,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
                     }
                     engine.setSpeechRate(0.85f)
                 }
-                if (!ready) onError("Instala una voz en español sin conexión.")
+                if (!ready) fail(Issue.SINTESIS, "Instala una voz en español sin conexión.")
                 else onReady()
             }
         }
@@ -49,7 +54,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
 
     fun speak(text: String, done: () -> Unit = {}) {
         stop()
-        if (!ready) return onError("La voz en español aún no está disponible.")
+        if (!ready) return fail(Issue.SINTESIS, "La voz en español aún no está disponible.")
         val id = generation.toString()
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
@@ -58,25 +63,26 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
             }
             @Suppress("OVERRIDE_DEPRECATION")
             override fun onError(utteranceId: String?) {
-                main.post { if (utteranceId == id && generation.toString() == id) this@SpeechManager.onError("Falló la voz.") }
+                main.post { if (utteranceId == id && generation.toString() == id) fail(Issue.SINTESIS, "Falló la voz.") }
             }
         })
-        if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) onError("Falló la voz.")
+        if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) fail(Issue.SINTESIS, "Falló la voz.")
     }
 
     fun listen() {
         stop()
-        if (!ready) return onError("Espera a que esté disponible la voz en español.")
+        if (!ready) return fail(Issue.SINTESIS, "Espera a que esté disponible la voz en español.")
         val id = generation
         try {
             val local = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
             val engine = when {
                 Build.VERSION.SDK_INT >= 31 && local && !fallback -> SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
                 strict || !SpeechRecognizer.isRecognitionAvailable(context) ->
-                    return onError("Falta reconocimiento local en español.")
+                    return fail(Issue.SERVICIO_VOZ, "Falta reconocimiento local en español.")
                 else -> SpeechRecognizer.createSpeechRecognizer(context)
             }
             recognizer = engine
+            val source = if (local && !fallback) Issue.RECONOCIMIENTO_LOCAL else Issue.RECONOCIMIENTO_SISTEMA
             engine.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
                 override fun onBeginningOfSpeech() = Unit
@@ -108,6 +114,8 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
                         return
                     }
                     stop()
+                    // El silencio al finalizar un turno de escucha automática es normal.
+                    if (error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) Diagnostics.incidents.record(source, code = error)
                     this@SpeechManager.onError(when (error) {
                         1, 2 -> "Falló la red del reconocimiento de voz. Comprueba el español sin conexión."
                         3 -> "No pude grabar. Revisa el acceso al micrófono."
@@ -123,7 +131,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
                     if (id != generation) return
                     val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                     stop()
-                    if (text.isNullOrBlank()) this@SpeechManager.onError("No entendí.") else onResult(text)
+                    if (text.isNullOrBlank()) fail(source, "No entendí.", SpeechRecognizer.ERROR_NO_MATCH) else onResult(text)
                 }
             })
             engine.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -133,7 +141,7 @@ class SpeechManager(private val context: Context, private val strict: Boolean) {
             })
         } catch (_: RuntimeException) {
             stop()
-            onError("No se pudo iniciar el reconocimiento.")
+            fail(Issue.SERVICIO_VOZ, "No se pudo iniciar el reconocimiento.")
         }
     }
 

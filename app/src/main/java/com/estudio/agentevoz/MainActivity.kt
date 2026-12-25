@@ -1,6 +1,8 @@
 package com.estudio.agentevoz
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,6 +13,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.core.widget.doAfterTextChanged
 import com.estudio.agentevoz.databinding.ActivityMainBinding
 import kotlinx.coroutines.*
@@ -106,7 +109,30 @@ class MainActivity : AppCompatActivity() {
                 root.postDelayed({ updateStatus() }, 300)
             }
             refresh.setOnClickListener { updateStatus() }
+            viewReport.setOnClickListener { showReport() }
         }
+    }
+
+    private fun showReport() {
+        updateStatus()
+        val report = "Asistente ${BuildConfig.VERSION_NAME} · Android API ${android.os.Build.VERSION.SDK_INT}\n" +
+            Diagnostics.incidents.report()
+        AlertDialog.Builder(this)
+            .setTitle("Historial de diagnóstico")
+            .setMessage(report)
+            .setPositiveButton("Copiar informe") { _, _ ->
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Diagnóstico", report))
+                toast("Informe copiado. Pégalo en el chat.")
+            }
+            .setNegativeButton("Cerrar", null)
+            .setNeutralButton("Borrar") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setMessage("¿Borrar el historial local de errores y bloqueos?")
+                    .setPositiveButton("Borrar") { _, _ ->
+                        Diagnostics.incidents.clear()
+                        updateStatus()
+                    }.setNegativeButton("Cancelar", null).show()
+            }.show()
     }
 
     private fun fill(c: Config) = with(ui) {
@@ -155,12 +181,16 @@ class MainActivity : AppCompatActivity() {
                     ui.tvConnectionStatus.text = when (result?.kind) {
                         Kind.BACK -> "Conectado. JSON válido para ${config.model}."
                         null -> Diagnostics.status
-                        else -> "El modelo no interpretó la prueba correctamente."
+                        else -> {
+                            Diagnostics.incidents.record(Issue.PRUEBA_INCORRECTA, result.kind)
+                            "El modelo no interpretó la prueba correctamente."
+                        }
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                Diagnostics.incidents.record(Issue.LISTA_MODELOS)
                 ui.tvConnectionStatus.text = "No pude consultar los modelos. Puedes escribir el identificador."
             }
             updateStatus()

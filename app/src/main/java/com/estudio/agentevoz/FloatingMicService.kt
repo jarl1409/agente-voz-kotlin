@@ -98,6 +98,7 @@ class FloatingMicService : Service() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
+                    Diagnostics.incidents.record(Issue.PROCESAMIENTO)
                     agent.state.pending = null
                     "No pude completar esa solicitud."
                 }

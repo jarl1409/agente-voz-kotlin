@@ -49,8 +49,9 @@ class AgentOrchestrator(
         private set
 
     fun nextTurn() = AgentOrchestrator(phone, provider, now).also { it.state = state.nextTurn() }
-    private fun blocked(reason: String): Reply {
-        Diagnostics.blocked.incrementAndGet()
+    private var currentKind: Kind? = null
+    private fun incident(issue: Issue, reason: String): Reply {
+        Diagnostics.incidents.record(issue, currentKind)
         return Reply(reason)
     }
 
@@ -58,6 +59,7 @@ class AgentOrchestrator(
         state.phase = Phase.PROCESSING
         val local = LocalCommandProcessor.parse(raw)
         val pending = state.pending
+        currentKind = pending?.command?.kind ?: local?.kind
         state.pending = null
         if (local != null || pending != null) Diagnostics.local.incrementAndGet()
         when (local?.kind) {
@@ -70,20 +72,20 @@ class AgentOrchestrator(
             Kind.CLARIFY -> return Reply(local.message)
             else -> Unit
         }
-        if (pending != null && now() >= pending.expires) return blocked("Se acabó el tiempo. Pídemelo de nuevo.")
-        if (pending == null && local?.kind == Kind.CONFIRM) return blocked("No hay nada que confirmar.")
-        val screen = phone.screen() ?: return Reply("No tengo acceso a la pantalla.")
+        if (pending != null && now() >= pending.expires) return incident(Issue.EXPIRADA, "Se acabó el tiempo. Pídemelo de nuevo.")
+        if (pending == null && local?.kind == Kind.CONFIRM) return incident(Issue.SIN_CONFIRMACION_PENDIENTE, "No hay nada que confirmar.")
+        val screen = phone.screen() ?: return incident(Issue.SIN_PANTALLA, "No tengo acceso a la pantalla.")
         state.activeApp = screen.app
         if (pending != null) {
-            if (!ActionValidator.unchanged(pending.screen, screen)) return blocked("La pantalla cambió. Pídemelo de nuevo.")
+            if (!ActionValidator.unchanged(pending.screen, screen)) return incident(Issue.PANTALLA_CAMBIO, "La pantalla cambió. Pídemelo de nuevo.")
             pending.action?.let {
-                if (local?.kind != Kind.CONFIRM) return blocked("No confirmé la acción. Queda cancelada.")
+                if (local?.kind != Kind.CONFIRM) return incident(Issue.CONFIRMACION_RECHAZADA, "No confirmé la acción. Queda cancelada.")
                 return execute(it, screen, pending.expires, confirmed = true)
             }
             if (pending.command.target.isEmpty() && pending.options.isEmpty()) {
                 val answer = normalize(raw).removePrefix("con ").removePrefix("a ")
                 if (local != null || answer.isBlank() || SafetyManager.forbidden(answer))
-                    return blocked("No entendí. Cancelé la búsqueda.")
+                    return incident(Issue.RESPUESTA_INVALIDA, "No entendí. Cancelé la búsqueda.")
                 val filled = pending.command.copy(target = answer)
                 return if (filled.kind in listOf(Kind.WHATSAPP_CHAT, Kind.DIAL_CONTACT))
                     contact(filled, screen, pending.expires) else search(filled, screen, pending.expires)
@@ -98,7 +100,7 @@ class AgentOrchestrator(
 
         if (local?.kind !in listOf(Kind.BACK, Kind.HOME, Kind.READ_SCREEN) &&
             (SafetyManager.forbidden(raw) || Regex("\\d{4,}").containsMatchIn(raw))) {
-            return blocked("Por seguridad no puedo hacer eso.")
+            return incident(Issue.SEGURIDAD, "Por seguridad no puedo hacer eso.")
         }
         val request = normalize(raw).removeSuffix(" por favor")
         val contextual = when {
@@ -109,18 +111,22 @@ class AgentOrchestrator(
         }
         if (contextual != null && local == null) Diagnostics.local.incrementAndGet()
         val command = contextual ?: local ?: run {
-            if (screen.protected || raw.length !in 1..320) return blocked("No puedo interpretar esta solicitud de forma segura.")
+            if (screen.protected || raw.length !in 1..320)
+                return incident(if (screen.protected) Issue.PANTALLA_PROTEGIDA else Issue.ORDEN_INVALIDA,
+                    "No puedo interpretar esta solicitud de forma segura.")
             val explain = Regex("\\b(explica\\w*|significa|describe\\w*|resume\\w*)\\b").containsMatchIn(normalize(raw))
             val data = if (explain) screen.summary() else ""
             val result = provider.interpret(raw, data, explain)
             currentCoroutineContext().ensureActive()
             if (result == null) return Reply("No pude interpretar la solicitud. Prueba con abre WhatsApp, ve a mi perfil de Instagram o ayuda.")
+            currentKind = result.kind
             if (!ActionValidator.grounded(result, raw) || (explain && result.kind != Kind.CLARIFY))
-                return blocked("Dime exactamente qué quieres hacer.")
+                return incident(Issue.MODELO_NO_COINCIDE, "Dime exactamente qué quieres hacer.")
             if (result.kind == Kind.CLARIFY) return Reply(if (explain) "La explicación es: ${result.message}" else "Dime qué aplicación y qué quieres hacer. Por ejemplo, abre el chat de Ana en WhatsApp.")
             result
         }
         state.last = command
+        currentKind = command.kind
         val target = normalize(command.target)
         return when (command.kind) {
             Kind.READ_SCREEN -> Reply(screen.summary())
@@ -137,16 +143,19 @@ class AgentOrchestrator(
                     if (matches.isEmpty()) "No encontré esa aplicación. Puedes abrir ${apps.sortedByDescending { normalize(it.label).contains(target) }.take(3).joinToString { it.label }}."
                     else "¿Cuál aplicación? ${matches.take(3).joinToString(" o ") { it.label }}. Di abre y el nombre completo."
                 )
-                if (app.packageName == screen.app) return blocked("Ya estás en ${app.label}.")
+                if (app.packageName == screen.app) return incident(Issue.APP_YA_ABIERTA, "Ya estás en ${app.label}.")
                 if (normalize(app.label).replace(" ", "") != target.replace(" ", ""))
                     return Reply("¿Te refieres a ${app.label}? Di abre y el nombre completo.")
                 execute(Action(command, app.packageName, app.label), screen)
             }
             Kind.OPEN_CHAT, Kind.CLICK -> {
-                if (screen.protected || !screen.complete) return blocked("No puedo verificar esta pantalla.")
+                if (screen.protected || !screen.complete)
+                    return incident(if (screen.protected) Issue.PANTALLA_PROTEGIDA else Issue.PANTALLA_INCOMPLETA,
+                        "No puedo verificar esta pantalla.")
                 if (command.kind == Kind.CLICK) {
                     val matches = screen.elements.filter { normalize(it.label) == target && it.path != null }.distinctBy { it.path }
-                    val item = matches.singleOrNull() ?: return blocked(if (matches.isEmpty()) "No veo ese botón." else "Hay varios botones iguales.")
+                    if (matches.isEmpty()) return incident(Issue.BOTON_AUSENTE, "No veo ese botón.")
+                    val item = matches.singleOrNull() ?: return incident(Issue.BOTON_AMBIGUO, "Hay varios botones iguales.")
                     return select(command, item, screen)
                 }
                 val options = ContactResolver.matches(target, screen.elements).distinctBy { it.path to it.label }
@@ -154,7 +163,7 @@ class AgentOrchestrator(
                 resolve(command, options, screen)
             }
             else -> {
-                Diagnostics.errors.incrementAndGet()
+                Diagnostics.incidents.record(Issue.INTENCION_DESCONOCIDA, command.kind)
                 Reply("No entendí. Prueba con abre el chat de María en WhatsApp o llévame a mi perfil de Instagram.")
             }
         }
@@ -166,7 +175,7 @@ class AgentOrchestrator(
             return Reply(if (command.kind == Kind.YOUTUBE_SEARCH) "¿Qué busco en YouTube?" else "¿Qué lugar buscas?")
         }
         if (command.target.length > 100 || Regex("\\d{4,}").containsMatchIn(command.target))
-            return blocked("Dime un nombre breve, sin datos privados.")
+            return incident(Issue.ORDEN_INVALIDA, "Dime un nombre breve, sin datos privados.")
         return execute(Action(command), screen, deadline)
     }
 
@@ -177,10 +186,10 @@ class AgentOrchestrator(
             state.pending = Pending(screen, now() + 30_000, command)
             return Reply(if (whatsapp) "¿Con quién quieres hablar por WhatsApp?" else "¿A quién quieres llamar?")
         }
-        if (!ContactResolver.validQuery(command.target)) return blocked("Dime solo el nombre del contacto.")
+        if (!ContactResolver.validQuery(command.target)) return incident(Issue.CONTACTO_INVALIDO, "Dime solo el nombre del contacto.")
         val contacts = (if (whatsapp) phone.whatsappContacts(command.target) else phone.phoneContacts(command.target))
-            ?: return Reply("Para buscar por nombre, activa Permitir contactos en el asistente.")
-        if (contacts.isEmpty()) return Reply("No encontré a ${command.target} en ${if (whatsapp) "WhatsApp" else "tus contactos"}. Prueba con el nombre guardado.")
+            ?: return incident(Issue.SIN_CONTACTOS, "Para buscar por nombre, activa Permitir contactos en el asistente.")
+        if (contacts.isEmpty()) return incident(Issue.CONTACTO_AUSENTE, "No encontré a ${command.target} en ${if (whatsapp) "WhatsApp" else "tus contactos"}. Prueba con el nombre guardado.")
         return resolve(command, contacts, screen, deadline)
     }
 
@@ -188,7 +197,7 @@ class AgentOrchestrator(
         if (options.any { it.path == null } || options.size > 3 ||
             options.distinctBy { normalize(it.label) }.size != options.size ||
             options.distinctBy { it.path }.size != options.size)
-            return blocked("No puedo distinguir esos contactos. Di el nombre completo o cambia de pantalla.")
+            return incident(Issue.CONTACTOS_AMBIGUOS, "No puedo distinguir esos contactos. Di el nombre completo o cambia de pantalla.")
         if (options.size == 1) return select(command, options.first(), screen, deadline)
         state.pending = Pending(screen, now() + 30_000, command, options)
         return Reply("Encontré a ${options.joinToString(" y ") { it.label }}. ¿Con cuál quieres hablar?")
@@ -207,17 +216,17 @@ class AgentOrchestrator(
             if (now() >= deadline) return@repeat
             val screen = if (index == 0 && entered) start else phone.screen() ?: return@repeat
             if (screen.app != INSTAGRAM) {
-                if (entered || screen.app != start.app) return blocked("Cambió la aplicación. Detuve la búsqueda.")
+                if (entered || screen.app != start.app) return incident(Issue.APP_CAMBIO, "Cambió la aplicación. Detuve la búsqueda.")
                 return@repeat
             }
             entered = true
             state.activeApp = INSTAGRAM
-            if (screen.protected) return blocked("Instagram muestra una pantalla protegida.")
+            if (screen.protected) return incident(Issue.PANTALLA_PROTEGIDA, "Instagram muestra una pantalla protegida.")
             val tab = ActionValidator.profileTab(screen) ?: return@repeat
             if (tab.selected) return Reply("Ya estás en tu perfil de Instagram.")
             return select(Command(Kind.PROFILE_TAB), tab, screen, deadline)
         }
-        return Reply("No vi la pestaña de perfil. Ve al inicio de Instagram y vuelve a pedírmelo.")
+        return incident(Issue.PERFIL_AUSENTE, "No vi la pestaña de perfil. Ve al inicio de Instagram y vuelve a pedírmelo.")
     }
 
     private suspend fun select(
@@ -233,15 +242,15 @@ class AgentOrchestrator(
     ): Reply {
         val context = currentCoroutineContext()
         context.ensureActive()
-        if (now() >= deadline) return blocked("La solicitud venció.")
+        if (now() >= deadline) return incident(Issue.EXPIRADA, "La solicitud venció.")
         if (SafetyManager.forbidden(action.label) || (screen.protected &&
-                action.command.kind in listOf(Kind.CLICK, Kind.OPEN_CHAT))) return blocked("Por seguridad no puedo hacer eso.")
+                action.command.kind in listOf(Kind.CLICK, Kind.OPEN_CHAT))) return incident(Issue.SEGURIDAD, "Por seguridad no puedo hacer eso.")
         if (state.history.any { (old, time) ->
                 old.command.kind == action.command.kind && normalize(old.label) == normalize(action.label) && now() - time < 3000
-            }) return blocked("Acabo de hacerlo.")
+            }) return incident(Issue.REPETICION, "Acabo de hacerlo.")
         if (action.command.kind == Kind.OPEN_CHAT && screen.elements.any {
                 it.path == action.id && SafetyManager.sensitiveLabel(it.label)
-            }) return blocked("Ese control podría realizar otra acción. Di el nombre exacto del botón.")
+            }) return incident(Issue.CONTROL_SENSIBLE, "Ese control podría realizar otra acción. Di el nombre exacto del botón.")
         val question = SafetyManager.confirmation(action)
         if (!confirmed && question != null) {
             state.pending = Pending(screen, now() + 20_000, action.command, action = action)
@@ -251,7 +260,7 @@ class AgentOrchestrator(
         if (!phone.execute(action, screen) {
                 context.ensureActive()
                 now() < deadline
-            }) return blocked("La pantalla cambió o no pude realizar la acción.")
+            }) return incident(Issue.EJECUCION_RECHAZADA, "La pantalla cambió o no pude realizar la acción.")
         if (state.history.size >= 5) state.history.removeFirst()
         state.history.addLast(action.copy(contacts = emptyList()) to now())
         return Reply(when (action.command.kind) {

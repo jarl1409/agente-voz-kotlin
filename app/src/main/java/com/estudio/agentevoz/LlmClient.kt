@@ -66,8 +66,7 @@ class Config(
 object Diagnostics {
     val local = AtomicInteger()
     val queries = AtomicInteger()
-    val errors = AtomicInteger()
-    val blocked = AtomicInteger()
+    val incidents = IncidentLog()
     @Volatile var status = "Sin probar"
     @Volatile var elapsed = 0L
     @Volatile var generation = "—"
@@ -79,7 +78,7 @@ object Diagnostics {
         Modelo: $generation
         Procesamiento: $elapsed ms
         Locales: ${local.get()} · Consultas: ${queries.get()}
-        Errores: ${errors.get()} · Bloqueos: ${blocked.get()}
+        ${incidents.summary()}
     """.trimIndent()
 }
 
@@ -176,15 +175,25 @@ class LlmClient(private val config: Config) : LlmProvider {
             val speed = number(root["timings"]?.takeIf { it.isJsonObject }?.asJsonObject, "predicted_per_second")
             usage = "entrada ${number(counts, "prompt_tokens") ?: "—"} · salida ${number(counts, "completion_tokens") ?: "—"} · ${speed ?: "—"} t/s"
             val choice = root.getAsJsonArray("choices")[0].asJsonObject
-            require(choice["finish_reason"]?.asString != "length")
+            if (choice["finish_reason"]?.asString == "length") {
+                Diagnostics.incidents.record(Issue.MODELO_TRUNCADO)
+                Diagnostics.status = "Respuesta incompleta"
+                return@withLock null
+            }
             val result = IntentParser.parse(choice.getAsJsonObject("message")["content"].asString)
             Diagnostics.status = if (result == null) "JSON incompatible" else "Conectado"
-            if (result == null) Diagnostics.errors.incrementAndGet()
+            if (result == null) Diagnostics.incidents.record(Issue.MODELO_JSON)
             result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Diagnostics.errors.incrementAndGet()
+            Diagnostics.incidents.record(when (e) {
+                is HttpError -> Issue.MODELO_HTTP
+                is java.io.InterruptedIOException -> Issue.MODELO_TIMEOUT
+                is IOException -> Issue.MODELO_RED
+                is IllegalArgumentException -> Issue.MODELO_CONFIGURACION
+                else -> Issue.MODELO_RESPUESTA
+            }, code = (e as? HttpError)?.code)
             Diagnostics.status = when (e) {
                 is HttpError -> "HTTP ${e.code}"
                 is IllegalArgumentException -> "Revisa URL, modo local y modelo"

@@ -128,6 +128,8 @@
             android:layout_height="wrap_content" android:text="Actualizar diagnóstico" />
         <TextView android:id="@+id/diagnostics" android:layout_width="match_parent"
             android:layout_height="wrap_content" android:textSize="16sp" />
+        <Button android:id="@+id/view_report" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="Ver y copiar diagnóstico" />
 
     </LinearLayout>
 </ScrollView>
