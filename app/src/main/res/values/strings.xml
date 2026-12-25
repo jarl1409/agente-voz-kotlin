@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Asistente de Voz</string>
+    <string name="accessibility_service_description">Asistente de voz que lee la pantalla y controla el teléfono por voz para personas que no saben leer.</string>
+</resources>

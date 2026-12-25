@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ImageView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/iv_mic"
+    android:layout_width="72dp"
+    android:layout_height="72dp"
+    android:padding="16dp"
+    android:src="@drawable/ic_mic"
+    android:background="@drawable/bg_mic_button"
+    android:contentDescription="Micrófono"
+    android:clickable="true"
+    android:focusable="true" />
