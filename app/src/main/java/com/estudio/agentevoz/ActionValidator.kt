@@ -1,0 +1,78 @@
+package com.estudio.agentevoz
+
+data class Element(val label: String, val path: String? = null, val position: String = "")
+data class Screen(
+    val app: String,
+    val window: Int,
+    val elements: List<Element>,
+    val protected: Boolean = false,
+    val complete: Boolean = true,
+    val revision: String = ""
+) {
+    fun summary(short: Boolean = false): String {
+        if (protected) return "Pantalla protegida."
+        val labels = elements.distinctBy { normalize(it.label) }
+        val selected = if (short) {
+            listOfNotNull(labels.firstOrNull { it.path == null }) + labels.filter { it.path != null }.take(2)
+        } else labels
+        return selected.joinToString(". ") { it.label }.take(900).ifEmpty { "No veo texto legible." }
+    }
+}
+
+data class App(val label: String, val packageName: String)
+data class Action(val command: Command, val id: String = "", val label: String = command.target)
+
+object ContactResolver {
+    private val name = Regex("[\\p{L}]+(?: [\\p{L}]+){0,5}")
+    fun matches(query: String, options: List<Element>): List<Element> {
+        val words = normalize(query).split(" ")
+        return options.filter {
+            val label = normalize(it.label)
+            name.matches(label) && words.all { word -> word in label.split(" ") }
+        }
+    }
+
+    fun choose(answer: String, options: List<Element>): Element? = when (normalize(answer)) {
+        "la primera", "el primero", "primera", "uno" -> options.getOrNull(0)
+        "la segunda", "el segundo", "segunda", "dos" -> options.getOrNull(1)
+        "la tercera", "el tercero", "tercera", "tres" -> options.getOrNull(2)
+        else -> matches(answer, options).singleOrNull()
+    }
+}
+
+object SafetyManager {
+    private val blocked = Regex("""\b(pag(?:a|o|ue)\w*|transfer\w*|banco\w*|banca|dinero|saldo|tarjeta\w*|credito|debito|financ\w*|girar|deposit\w*|retiro|nequi|daviplata|paypal|wallet|contrasena\w*|clave\w*|password|pin|otp|codigo\w*|verificacion|seguridad|permiso\w*|huella\w*|biometr\w*|desbloqu\w*|restablec\w*|administrador|accesibilidad|autentic\w*|payment|pay|security|permissions?)\b""")
+    private val sensitive = Regex("""\b(envi\w*|mand\w*|borr\w*|elimin\w*|llam\w*|videollam\w*|marcar|compart\w*|compr\w*|confirm\w*|acept\w*|public\w*|instal\w*|permit\w*|autoriza\w*|suscri\w*|desinstal\w*|send|delete|call|share|buy|allow|ok|si|continuar)\b""")
+    private val financial = Regex("""\b(abonar|abono|recarg\w*|enviar dinero|transaccion\w*|consign\w*|factura\w*|bank\w*|bizum|efectivo|inversion\w*|prestamo\w*|retiros|cuenta bancaria|token|patron|doble factor|datos de fabrica|factory reset|clave de acceso)\b""")
+    fun forbidden(text: String): Boolean {
+        val normalized = normalize(text)
+        return blocked.containsMatchIn(normalized) || financial.containsMatchIn(normalized)
+    }
+    fun sensitiveLabel(label: String) = sensitive.containsMatchIn(normalize(label))
+    fun needsConfirmation(action: Action) = action.command.kind == Kind.CLICK || sensitiveLabel(action.label)
+}
+
+object ActionValidator {
+    // El modelo puede clasificar una orden indirecta, pero nunca aportar su destino.
+    fun grounded(command: Command, raw: String): Boolean {
+        val text = normalize(raw)
+        val target = normalize(command.target)
+        if (Regex("\\b(no|nunca|tampoco|sin|ni)\\b").containsMatchIn(text)) return false
+        return when (command.kind) {
+            Kind.OPEN_APP -> Regex("(?:(?:puedes|podrias|quiero|quisiera) )?(?:abrir|abrirme|iniciar|mostrarme|entrar a) (?:la )?${Regex.escape(target)}").matches(text)
+            Kind.CLICK -> Regex("(?:puedes |podrias |quiero )?(?:pulsar|tocar|seleccionar|presionar) (?:el boton )?${Regex.escape(target)}").matches(text)
+            Kind.OPEN_CHAT -> Regex("(?:me gustaria|podria|puedo|deseo) (?:hablar|chatear|conversar) con ${Regex.escape(target)}").matches(text)
+            Kind.BACK -> text in setOf("quiero volver atras", "puedes regresar")
+            Kind.HOME -> text in setOf("quiero ir al inicio", "llevame al inicio")
+            else -> true
+        }
+    }
+
+    fun apps(query: String, apps: List<App>): List<App> {
+        fun key(name: String) = normalize(name).replace(" ", "")
+        val exact = apps.filter { key(it.label) == key(query) }
+        return exact.ifEmpty { apps.filter { key(it.label).startsWith(key(query)) } }
+    }
+
+    fun unchanged(before: Screen, after: Screen?) = before == after
+}

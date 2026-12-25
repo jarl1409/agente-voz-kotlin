@@ -2,215 +2,183 @@ package com.estudio.agentevoz
 
 import android.Manifest
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.speech.tts.TextToSpeech
-import android.text.Editable
-import android.text.TextWatcher
-import android.widget.Button
-import android.widget.EditText
-import android.widget.TextView
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import java.util.Locale
+import androidx.core.widget.doAfterTextChanged
+import com.estudio.agentevoz.databinding.ActivityMainBinding
+import kotlinx.coroutines.*
 
 class MainActivity : AppCompatActivity() {
-
-    private lateinit var prefs: SharedPreferences
-    private lateinit var etBaseUrl: EditText
-    private lateinit var etApiKey: EditText
-    private lateinit var etModel: EditText
-    private lateinit var tvConnectionStatus: TextView
-    private lateinit var btnConnection: Button
-    private lateinit var btnStart: Button
-    private var connectionTestRunning = false
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    private lateinit var ui: ActivityMainBinding
+    private val prefs by lazy { getSharedPreferences("agente_voz", MODE_PRIVATE) }
+    private val scope = MainScope()
+    private var job: Job? = null
+    private var voice: SpeechManager? = null
+    private lateinit var loaded: Config
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-        prefs = getSharedPreferences("agente_voz", MODE_PRIVATE)
-
-        etBaseUrl = findViewById(R.id.et_base_url)
-        etApiKey = findViewById(R.id.et_api_key)
-        etModel = findViewById(R.id.et_model)
-        tvConnectionStatus = findViewById(R.id.tv_connection_status)
-        val btnAccessibility = findViewById<Button>(R.id.btn_accessibility)
-        val btnTest = findViewById<Button>(R.id.btn_test)
-        btnConnection = findViewById(R.id.btn_connection)
-        btnStart = findViewById(R.id.btn_start)
-
-        etBaseUrl.setText(prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL))
-        etApiKey.setText(prefs.getString("api_key", ""))
-        etModel.setText(prefs.getString("model", LlmClient.DEFAULT_MODEL))
-        listOf(etBaseUrl, etApiKey, etModel).forEach { field ->
-            field.addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    if (!connectionTestRunning) {
-                        setConnectionStatus("Configuración modificada; prueba la conexión.", null)
+        ui = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(ui.root)
+        with(ui) {
+            profile.adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, Profile.entries)
+            loaded = Config.load(prefs)
+            profile.setSelection(loaded.profile.ordinal)
+            strict.isChecked = loaded.strict
+            networkVoice.isEnabled = !loaded.strict
+            networkVoice.isChecked = prefs.getBoolean("network_voice", false)
+            fill(loaded)
+            profile.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (loaded.profile.ordinal != position) fill(Config.load(prefs, Profile.entries[position]))
+                }
+            }
+            listOf(etBaseUrl, etApiKey, etModel, temperature, tokens, timeout).forEach { field ->
+                field.doAfterTextChanged {
+                    job?.cancel()
+                    tvConnectionStatus.text = "Configuración modificada. Prueba la conexión."
+                }
+            }
+            etBaseUrl.doAfterTextChanged {
+                etApiKey.text.clear()
+            }
+            strict.setOnCheckedChangeListener { _, enabled ->
+                job?.cancel()
+                networkVoice.isEnabled = !enabled
+                voice?.shutdown()
+                voice = null
+                FloatingMicService.stop(this@MainActivity)
+                prefs.edit().putBoolean("strict", enabled).apply()
+                tvConnectionStatus.text = "Modo cambiado. Activa de nuevo el micrófono."
+            }
+            networkVoice.setOnCheckedChangeListener { _, allowed ->
+                voice?.shutdown()
+                voice = null
+                FloatingMicService.stop(this@MainActivity)
+                prefs.edit().putBoolean("network_voice", allowed).apply()
+                tvConnectionStatus.text = "Permiso de voz cambiado. Activa de nuevo el micrófono."
+            }
+            btnAccessibility.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            btnTest.setOnClickListener {
+                if (!mic()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 100)
+                FloatingMicService.stop(this@MainActivity)
+                voice?.shutdown()
+                voice = SpeechManager(this@MainActivity, strict.isChecked || !networkVoice.isChecked).apply {
+                    onError = { toast(it) }
+                    initTts { speak("Esta es una prueba de lectura en voz alta.") }
+                }
+            }
+            btnConnection.setOnClickListener { checkProvider(false) }
+            models.setOnClickListener { checkProvider(true) }
+            btnStart.setOnClickListener {
+                job?.cancel()
+                val config = config() ?: return@setOnClickListener
+                config.save(prefs)
+                voice?.shutdown()
+                voice = null
+                when {
+                    !VoiceAgentService.isRunning -> toast("Activa el servicio de accesibilidad.")
+                    !mic() -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 100)
+                    !Settings.canDrawOverlays(this@MainActivity) ->
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    else -> {
+                        FloatingMicService.start(this@MainActivity)
+                        toast("Micrófono activado.")
                     }
                 }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-        }
-
-        btnAccessibility.setOnClickListener {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-
-        btnTest.setOnClickListener {
-            if (ensureMicPermission()) {
-                speak("Hola, esto es una prueba de lectura en voz alta.")
+                updateStatus()
             }
-        }
-
-        btnConnection.setOnClickListener {
-            runConnectionTest(startServiceOnSuccess = false)
-        }
-
-        btnStart.setOnClickListener {
-            saveConfig()
-            if (!VoiceAgentService.isRunning) {
-                setConnectionStatus(
-                    "Accesibilidad no está activa. Activa Asistente de Voz en Ajustes.",
-                    success = false
-                )
-                return@setOnClickListener
+            stop.setOnClickListener {
+                FloatingMicService.stop(this@MainActivity)
+                root.postDelayed({ updateStatus() }, 300)
             }
-            if (!ensureMicPermission()) return@setOnClickListener
-            if (!Settings.canDrawOverlays(this)) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
-                Toast.makeText(this, "Activa la superposición y vuelve aquí.", Toast.LENGTH_LONG).show()
-            } else {
-                runConnectionTest(startServiceOnSuccess = true)
-            }
-        }
-
-        initTts()
-        updateStatus()
-    }
-
-    private fun initTts() {
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale("es", "CO")
-                tts?.setSpeechRate(0.85f)
-                ttsReady = true
-            }
+            refresh.setOnClickListener { updateStatus() }
         }
     }
 
-    private fun speak(text: String) {
-        if (ttsReady) {
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "test")
-        } else {
-            Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    private fun fill(c: Config) = with(ui) {
+        loaded = c
+        etBaseUrl.setText(c.base)
+        etApiKey.setText(c.key)
+        etModel.setAdapter(ArrayAdapter<String>(this@MainActivity, android.R.layout.simple_dropdown_item_1line))
+        etModel.setText(c.model, false)
+        temperature.setText(c.temperature.toString())
+        tokens.setText(c.tokens.toString())
+        timeout.setText(c.timeout.toString())
+    }
+
+    private fun config(): Config? = with(ui) {
+        val temp = temperature.text.toString().replace(',', '.').toDoubleOrNull()
+        val max = tokens.text.toString().toIntOrNull()
+        val seconds = timeout.text.toString().toIntOrNull()
+        if (temp == null || temp !in 0.0..2.0 || max == null || max !in 8..1024 || seconds == null || seconds !in 1..300) {
+            toast("Temperatura 0–2, tokens 8–1024 y tiempo 1–300 segundos.")
+            return null
         }
+        Config(loaded.profile, etBaseUrl.text.toString().trim(), etModel.text.toString().trim(),
+            etApiKey.text.toString().trim(), strict.isChecked, temp, max, seconds, loaded.session)
     }
 
-    private fun saveConfig() {
-        prefs.edit()
-            .putString("base_url", etBaseUrl.text.toString().trim())
-            .putString("api_key", etApiKey.text.toString().trim())
-            .putString("model", etModel.text.toString().trim())
-            .apply()
-    }
-
-    private fun runConnectionTest(startServiceOnSuccess: Boolean) {
-        if (connectionTestRunning) return
-        saveConfig()
-        connectionTestRunning = true
-        btnConnection.isEnabled = false
-        btnStart.isEnabled = false
-        etBaseUrl.isEnabled = false
-        etApiKey.isEnabled = false
-        etModel.isEnabled = false
-        setConnectionStatus("Probando conexión con OpenCode Go…", success = null)
-
-        val client = LlmClient(
-            baseUrl = etBaseUrl.text.toString().trim(),
-            apiKey = etApiKey.text.toString().trim(),
-            model = etModel.text.toString().trim(),
-            sessionId = LlmClient.getOrCreateSessionId(this)
-        )
-        Thread {
-            val result = client.testConnection()
-            runOnUiThread {
-                connectionTestRunning = false
-                btnConnection.isEnabled = true
-                btnStart.isEnabled = true
-                etBaseUrl.isEnabled = true
-                etApiKey.isEnabled = true
-                etModel.isEnabled = true
-                setConnectionStatus(result.message, result.success)
-                if (result.success && startServiceOnSuccess) {
-                    FloatingMicService.start(this)
-                    Toast.makeText(
-                        this,
-                        "Conexión confirmada. Micrófono flotante activado.",
-                        Toast.LENGTH_LONG
-                    ).show()
+    private fun checkProvider(list: Boolean) {
+        val config = config() ?: return
+        if (runCatching { config.endpoint("models") }.isFailure) {
+            ui.tvConnectionStatus.text = "URL inválida. Usa HTTPS externo o 127.0.0.1 en modo local."
+            return
+        }
+        job?.cancel()
+        config.save(prefs)
+        val client = LlmClient(config)
+        ui.tvConnectionStatus.text = "Consultando ${config.profile}…"
+        job = scope.launch {
+            try {
+                if (list) {
+                    val names = withContext(Dispatchers.IO) { client.models() }
+                    ui.etModel.setAdapter(ArrayAdapter(this@MainActivity, android.R.layout.simple_dropdown_item_1line, names))
+                    ui.etModel.requestFocus()
+                    ui.etModel.showDropDown()
+                    ui.tvConnectionStatus.text = "${names.size} modelos. También puedes escribir el identificador."
+                } else {
+                    val result = withContext(Dispatchers.IO) { client.interpret("Vuelve atrás", "", false) }
+                    ui.tvConnectionStatus.text = when (result?.kind) {
+                        Kind.BACK -> "Conectado. JSON válido para ${config.model}."
+                        null -> Diagnostics.status
+                        else -> "El modelo no interpretó la prueba correctamente."
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                ui.tvConnectionStatus.text = "No pude consultar los modelos. Puedes escribir el identificador."
             }
-        }.start()
-    }
-
-    private fun setConnectionStatus(message: String, success: Boolean?) {
-        tvConnectionStatus.text = message
-        tvConnectionStatus.setTextColor(
-            when (success) {
-                true -> Color.rgb(27, 128, 57)
-                false -> Color.rgb(183, 28, 28)
-                null -> Color.DKGRAY
-            }
-        )
-    }
-
-    private fun ensureMicPermission(): Boolean {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return true
+            updateStatus()
         }
-        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 100)
-        return false
     }
 
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    private fun mic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     override fun onResume() {
         super.onResume()
         updateStatus()
     }
 
-    private fun updateStatus() {
-        val tvAccessibility = findViewById<TextView>(R.id.tv_accessibility_status)
-        val tvMic = findViewById<TextView>(R.id.tv_mic_status)
-        val tvOverlay = findViewById<TextView>(R.id.tv_overlay_status)
-
-        tvAccessibility.text = "Accesibilidad: " +
-            if (VoiceAgentService.isRunning) "ACTIVA" else "NO ACTIVA"
-
-        val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        tvMic.text = "Micrófono: " + if (micGranted) "PERMITIDO" else "SIN PERMISO"
-
-        tvOverlay.text = "Superposición: " +
-            if (Settings.canDrawOverlays(this)) "PERMITIDA" else "NO PERMITIDA"
+    private fun updateStatus() = with(ui) {
+        tvAccessibilityStatus.text = "Accesibilidad: " + if (VoiceAgentService.isRunning) "ACTIVA" else "NO ACTIVA"
+        tvMicStatus.text = "Micrófono: " + if (mic()) "PERMITIDO" else "SIN PERMISO"
+        tvOverlayStatus.text = "Superposición: " + if (Settings.canDrawOverlays(this@MainActivity)) "PERMITIDA" else "NO PERMITIDA"
+        diagnostics.text = Diagnostics.display(Config.load(prefs))
     }
 
     override fun onDestroy() {
-        tts?.shutdown()
+        scope.cancel()
+        voice?.shutdown()
         super.onDestroy()
     }
 }

@@ -38,12 +38,18 @@
             android:layout_marginTop="4dp"
             android:textSize="16sp" />
 
+        <Spinner android:id="@+id/profile" android:layout_width="match_parent"
+            android:layout_height="52dp" android:contentDescription="Proveedor" />
+        <CheckBox android:id="@+id/strict" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="Solo local: voz y modelo en el teléfono" />
+        <CheckBox android:id="@+id/network_voice" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="Permitir voz del sistema con red si falta voz local" />
         <EditText
             android:id="@+id/et_base_url"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:hint="URL base de OpenCode Go"
+            android:hint="URL base compatible con OpenAI"
             android:inputType="textUri" />
 
         <EditText
@@ -51,23 +57,35 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:hint="API key"
+            android:hint="API key (opcional para servidores locales)"
             android:inputType="textPassword" />
 
-        <EditText
+        <AutoCompleteTextView
             android:id="@+id/et_model"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:hint="Modelo (ID exacto de OpenCode Go)"
+            android:hint="Modelo (escribir o elegir)"
             android:inputType="textNoSuggestions" />
 
+        <Button android:id="@+id/models" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="Consultar modelos" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="Temperatura · Máximo de tokens · Tiempo límite (s)" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content">
+            <EditText android:id="@+id/temperature" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:hint="Temperatura" android:inputType="numberDecimal" />
+            <EditText android:id="@+id/tokens" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:hint="Tokens" android:inputType="number" />
+            <EditText android:id="@+id/timeout" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:hint="Segundos" android:inputType="number" />
+        </LinearLayout>
         <Button
             android:id="@+id/btn_connection"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Probar conexión con OpenCode Go" />
+            android:text="Probar conexión y JSON" />
 
         <TextView
             android:id="@+id/tv_connection_status"
@@ -97,7 +115,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Verificar y activar micrófono flotante" />
+            android:text="Guardar y activar micrófono flotante" />
+        <Button android:id="@+id/stop" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="Desactivar asistente" />
+        <Button android:id="@+id/refresh" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="Actualizar diagnóstico" />
+        <TextView android:id="@+id/diagnostics" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="16sp" />
 
     </LinearLayout>
 </ScrollView>

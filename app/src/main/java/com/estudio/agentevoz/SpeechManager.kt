@@ -2,7 +2,10 @@ package com.estudio.agentevoz
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -10,98 +13,130 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
-class SpeechManager(private val context: Context) {
-
-    var onResult: ((String) -> Unit)? = null
-    var onError: ((String) -> Unit)? = null
-
-    private var speechRecognizer: SpeechRecognizer? = null
+class SpeechManager(private val context: Context, private val strict: Boolean) {
+    private val main = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    private var ready = false
+    private var generation = 0
+    private val languages = listOf("es-CO", "es-MX", "es-ES", "es-US", "es")
+    private var language = 0
+    private var fallback = false
+    var onResult: (String) -> Unit = {}
+    var onError: (String) -> Unit = {}
 
-    fun initTts(onDone: (() -> Unit)? = null) {
+    fun initTts(onReady: () -> Unit = {}) {
         tts = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale("es", "CO")
-                tts?.setSpeechRate(0.85f)
-                ttsReady = true
+            main.post {
+                val engine = tts ?: return@post
+                if (status == TextToSpeech.SUCCESS) {
+                    val offline = engine.voices.orEmpty().filter {
+                        it.locale.language == "es" && !it.isNetworkConnectionRequired &&
+                            TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features.orEmpty()
+                    }.maxByOrNull { it.locale.country == "CO" }
+                    ready = when {
+                        offline != null -> engine.setVoice(offline) == TextToSpeech.SUCCESS
+                        strict -> false
+                        else -> engine.setLanguage(Locale("es", "CO")) >= TextToSpeech.LANG_AVAILABLE
+                    }
+                    engine.setSpeechRate(0.85f)
+                }
+                if (!ready) onError("Instala una voz en español sin conexión.")
+                else onReady()
             }
-            onDone?.invoke()
         }
     }
 
-    fun speak(text: String, onDone: (() -> Unit)? = null) {
-        if (text.isBlank()) {
-            onDone?.invoke()
-            return
-        }
-        if (!ttsReady) {
-            onDone?.invoke()
-            return
-        }
+    fun speak(text: String, done: () -> Unit = {}) {
+        stop()
+        if (!ready) return onError("La voz en español aún no está disponible.")
+        val id = generation.toString()
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) { onDone?.invoke() }
-            override fun onError(utteranceId: String?) { onDone?.invoke() }
+            override fun onStart(utteranceId: String?) = Unit
+            override fun onDone(utteranceId: String?) {
+                main.postDelayed({ if (utteranceId == id && generation.toString() == id) done() }, 250)
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onError(utteranceId: String?) {
+                main.post { if (utteranceId == id && generation.toString() == id) onError("Falló la voz.") }
+            }
         })
-        val utteranceId = "agente_${System.currentTimeMillis()}"
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) onError("Falló la voz.")
     }
 
     fun listen() {
-        destroyRecognizer()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context)
-        speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onError(error: Int) {
-                onError?.invoke(errorMessage(error))
+        stop()
+        if (!ready) return onError("Espera a que esté disponible la voz en español.")
+        val id = generation
+        try {
+            val local = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+            val engine = when {
+                Build.VERSION.SDK_INT >= 31 && local && !fallback -> SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                strict || !SpeechRecognizer.isRecognitionAvailable(context) ->
+                    return onError("Falta reconocimiento local en español.")
+                else -> SpeechRecognizer.createSpeechRecognizer(context)
             }
-            override fun onResults(results: Bundle?) {
-                val text = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                if (!text.isNullOrBlank()) onResult?.invoke(text)
-            }
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-CO")
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            recognizer = engine
+            engine.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) = Unit
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onPartialResults(partialResults: Bundle?) = Unit
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                override fun onError(error: Int) {
+                    if (id != generation) return
+                    if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) {
+                        if (language < languages.lastIndex) {
+                            language++
+                            return listen()
+                        }
+                        if (local && !strict && !fallback) {
+                            fallback = true
+                            language = 0
+                            return listen()
+                        }
+                    }
+                    stop()
+                    this@SpeechManager.onError(when (error) {
+                        6, 7 -> "No entendí. Toca el micrófono para repetir."
+                        12, 13 -> "Descarga español para reconocimiento sin conexión."
+                        else -> "Error de voz ($error)."
+                    })
+                }
+                override fun onResults(results: Bundle?) {
+                    if (id != generation) return
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    stop()
+                    if (text.isNullOrBlank()) this@SpeechManager.onError("No entendí.") else onResult(text)
+                }
+            })
+            engine.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languages[language])
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            })
+        } catch (_: RuntimeException) {
+            stop()
+            onError("No se pudo iniciar el reconocimiento.")
         }
-        speechRecognizer?.startListening(intent)
     }
 
-    fun stopListening() {
-        speechRecognizer?.stopListening()
-    }
-
-    fun destroyRecognizer() {
-        speechRecognizer?.destroy()
-        speechRecognizer = null
+    fun stop() {
+        generation++
+        recognizer?.cancel()
+        recognizer?.destroy()
+        recognizer = null
+        tts?.stop()
     }
 
     fun shutdown() {
-        destroyRecognizer()
-        tts?.stop()
+        stop()
+        main.removeCallbacksAndMessages(null)
         tts?.shutdown()
         tts = null
-        ttsReady = false
-    }
-
-    private fun errorMessage(code: Int): String = when (code) {
-        SpeechRecognizer.ERROR_AUDIO -> "Error de audio."
-        SpeechRecognizer.ERROR_CLIENT -> "Error interno de voz."
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Falta permiso de micrófono."
-        SpeechRecognizer.ERROR_NETWORK -> "Error de red de voz."
-        SpeechRecognizer.ERROR_NO_MATCH -> "No entendí, por favor repite."
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Tiempo agotado."
-        else -> "Error de reconocimiento ($code)."
+        ready = false
     }
 }

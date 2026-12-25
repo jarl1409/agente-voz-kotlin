@@ -20,6 +20,7 @@ import android.view.ViewConfiguration
 import android.widget.ImageView
 import android.widget.Toast
 import kotlin.math.abs
+import kotlinx.coroutines.*
 
 class FloatingMicService : Service() {
 
@@ -46,6 +47,9 @@ class FloatingMicService : Service() {
     private var speech: SpeechManager? = null
     private var orchestrator: AgentOrchestrator? = null
     private var listening = false
+    private val scope = MainScope()
+    private var turn: Job? = null
+    private var expiry: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -54,30 +58,82 @@ class FloatingMicService : Service() {
         startForeground(NOTIF_ID, buildNotification())
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-        speech = SpeechManager(this)
-        speech?.initTts()
+        addOverlay()
+    }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        turn?.cancel()
+        expiry?.cancel()
+        speech?.shutdown()
+        listening = false
+        setMicVisual(false)
         val prefs = getSharedPreferences("agente_voz", Context.MODE_PRIVATE)
-        val baseUrl = prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL)
-            ?: LlmClient.DEFAULT_BASE_URL
-        val apiKey = prefs.getString("api_key", "") ?: ""
-        val model = prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: LlmClient.DEFAULT_MODEL
-        val sessionId = LlmClient.getOrCreateSessionId(this)
-        val llm = LlmClient(baseUrl, apiKey, model, sessionId)
-        orchestrator = AgentOrchestrator(this, speech!!, llm)
-
-        speech?.onResult = { text ->
+        val config = Config.load(prefs)
+        val phone = VoiceAgentService.instance ?: run {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        Diagnostics.active = "${config.profile} · ${config.model}"
+        orchestrator = AgentOrchestrator(phone, LlmClient(config), android.os.SystemClock::elapsedRealtime)
+        val voice = SpeechManager(this, config.strict || !prefs.getBoolean("network_voice", false))
+        speech = voice
+        voice.onResult = { text ->
             listening = false
             setMicVisual(false)
-            orchestrator?.onUserSpoke(text)
+            expiry?.cancel()
+            turn = scope.launch {
+                // Un turno cancelado nunca publica sus opciones o confirmaciones.
+                val agent = orchestrator?.nextTurn() ?: return@launch
+                orchestrator?.state?.pending = null
+                val start = android.os.SystemClock.elapsedRealtime()
+                val reply = try {
+                    val result = withContext(Dispatchers.IO) { agent.respond(text) }
+                    Diagnostics.elapsed = android.os.SystemClock.elapsedRealtime() - start
+                    orchestrator = agent
+                    if (result.readAfter) {
+                        delay(650)
+                        val summary = withContext(Dispatchers.IO) { phone.screen()?.summary(short = true).orEmpty() }
+                        "${result.text} $summary"
+                    } else result.text
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    agent.state.pending = null
+                    "No pude completar esa solicitud."
+                }
+                orchestrator = agent
+                agent.state.spoken = reply
+                agent.state.phase = Phase.SPEAKING
+                agent.state.pending?.let { request ->
+                    expiry = scope.launch {
+                        delay(request.expires - android.os.SystemClock.elapsedRealtime())
+                        if (agent.state.pending === request) agent.state.pending = null
+                    }
+                }
+                voice.speak(reply) { listen() }
+            }
         }
-        speech?.onError = { err ->
+        voice.onError = { err ->
+            orchestrator?.state?.phase = Phase.ERROR
+            orchestrator?.state?.pending = null
             listening = false
             setMicVisual(false)
             Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
         }
+        voice.initTts()
+        return START_NOT_STICKY
+    }
 
-        addOverlay()
+    private fun listen() {
+        val state = orchestrator?.state ?: return
+        state.phase = when {
+            state.pending?.action != null -> Phase.WAITING_CONFIRMATION
+            state.pending != null -> Phase.WAITING_CLARIFICATION
+            else -> Phase.LISTENING
+        }
+        listening = true
+        setMicVisual(true)
+        speech?.listen()
     }
 
     private fun addOverlay() {
@@ -104,14 +160,16 @@ class FloatingMicService : Service() {
         }
         val mic: ImageView = view.findViewById(R.id.iv_mic)
         mic.setOnClickListener {
-            if (listening) {
-                speech?.stopListening()
+            if (listening || turn?.isActive == true || orchestrator?.state?.phase == Phase.SPEAKING) {
+                turn?.cancel()
+                expiry?.cancel()
+                speech?.stop()
+                orchestrator?.state?.pending = null
+                orchestrator?.state?.phase = Phase.IDLE
                 listening = false
                 setMicVisual(false)
             } else {
-                listening = true
-                setMicVisual(true)
-                speech?.listen()
+                listen()
             }
         }
 
@@ -161,6 +219,7 @@ class FloatingMicService : Service() {
         windowManager.addView(view, params)
         overlayView = view
         view.post {
+            if (overlayView !== view) return@post
             clampOverlayPosition(params, view)
             windowManager.updateViewLayout(view, params)
         }
@@ -180,6 +239,9 @@ class FloatingMicService : Service() {
     }
 
     override fun onDestroy() {
+        Diagnostics.active = null
+        scope.cancel()
+        orchestrator = null
         overlayView?.let { windowManager.removeView(it) }
         overlayView = null
         speech?.shutdown()

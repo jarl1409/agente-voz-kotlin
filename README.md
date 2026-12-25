@@ -1,77 +1,51 @@
-# Agente de Voz (Kotlin)
+# Asistente de voz en español
 
-Asistente de voz para una persona mayor analfabeta: escucha, lee la pantalla y
-controla el teléfono de forma segura mediante un cerebro LLM.
+Android 8+ (minSdk 26, compile/target 34). El asistente lee la pantalla bajo demanda y permite manejar aplicaciones por voz. La configuración inicial requiere ayuda de una persona que pueda leer.
 
-## Requisitos
-- Android Studio (o Gradle + JDK 17 + Android SDK 34 instalados).
-- minSdk 26, targetSdk/compileSdk 34. No usa dependencias externas raras:
-  OkHttp, Gson y AndroidX clásico (View/XML).
+## Configurar Qwen en el teléfono
 
-## Compilar
-1. Abre la carpeta `agente-voz-kotlin` en Android Studio y espera la sincronización
-   de Gradle (o ejecuta `./gradlew assembleDebug` si tienes el wrapper/SDK).
-2. Conecta un dispositivo/emulador con API 26+.
-3. Instala la app (`Run` o `adb install app/build/outputs/apk/debug/app-debug.apk`).
+1. En un servidor compatible con OpenAI **en el mismo teléfono**, carga Qwen2.5-3B-Instruct GGUF Q4_K_M. Si necesitas reducir la memoria, prueba Qwen2.5-1.5B-Instruct. El modelo y el servidor se instalan aparte.
+2. Por ejemplo, si ya tienes `llama-server` y el GGUF, ejecuta en la terminal del teléfono:
 
-## Configuración en el teléfono
-1. En la app, configura OpenCode Go:
-   - URL base: `https://opencode.ai/inference/go/openai/v1`
-   - Modelo: `deepseek-v4-pro` (o el ID exacto que uses en Go).
-   - API key personal de OpenCode Console (`oc_sk_...`); se guarda en SharedPreferences,
-     no está hardcodeada.
-2. Pulsa **Probar conexión con OpenCode Go**. Debe mostrar "Conectado" y el modelo
-   antes de activar el micrófono. La prueba valida URL, clave, sesión y modelo con una
-   petición real; si falla, muestra el código HTTP y el detalle recibido.
-3. Activa el **servicio de accesibilidad**: pulsa "Abrir Ajustes de Accesibilidad"
-   y activa "Asistente de Voz".
-4. Concede **permiso de micrófono** (botón de prueba).
-5. **Android 13+**: si no puedes activar el botón flotante, ve a
-   *Ajustes > Apps > Asistente de Voz > Permitir ajustes restringidos* y luego
-   activa la superposición (SYSTEM_ALERT_WINDOW).
-6. Pulsa "Activar botón flotante". Se vuelve a comprobar la conexión antes de
-   iniciar el servicio. Arrastra la burbuja a una zona que no tape el teclado; su
-   posición queda guardada.
+   ```sh
+   llama-server -m /ruta/modelo.gguf -a qwen2.5-3b-instruct -c 2048 --host 127.0.0.1 --port 8080
+   ```
 
-## Flujo de uso
-1. La persona toca el botón flotante y habla.
-2. El agente lee la pantalla (resumen deduplicado), consulta al LLM y responde por voz.
-3. Si la acción es delicada (`needs_confirmation` o palabra de riesgo: pagar,
-   transferir, borrar, enviar, comprar, contraseña, banco), pide confirmación oral
-   ("sí"/"confirmar") antes de ejecutar.
-4. Después de abrir una app, pulsar, volver o ir al inicio, lee el título y hasta dos
-   botones para orientar a la persona. Si no encuentra una app, propone hasta tres
-   aplicaciones instaladas que podrían corresponder. Di **"ayuda"** para escuchar
-   los comandos disponibles.
+3. Descarga el reconocimiento y una voz de síntesis en español en los ajustes de Android. Activa **Solo local**. Requiere reconocimiento en el dispositivo (Android 12+ y servicio compatible) y voz instalada sin red. Prefiere español colombiano y prueba otras variantes cuando el reconocedor informa que falta el idioma.
+4. Elige **Servidor local**, `http://127.0.0.1:8080/v1`, clave vacía si el servidor lo permite. Pulsa **Consultar modelos** y elige el alias, o escríbelo. Temperatura `0`, máximo `64` tokens y tiempo límite `60` segundos. El contexto se configura en el servidor.
+5. **Probar conexión y JSON** comprueba una orden de volver atrás sin ejecutarla. Si falla, puedes activar el micrófono para usar los comandos locales.
+6. Activa **Asistente de Voz** en Accesibilidad. Concede micrófono y superposición. En Android 13+ puede hacer falta permitir ajustes restringidos en la ficha de la aplicación. Pulsa **Guardar y activar micrófono flotante** al volver de los ajustes y después de cambiar el perfil. El botón se puede arrastrar. La prueba de voz detiene el asistente para evitar ecos.
 
-## Probar con un endpoint local (mock)
-Sin gastar API real, levanta un servidor HTTP local que responda el JSON esperado
-en `/chat/completions`. Ejemplo con Python:
+## Uso y límites
 
-```python
-import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+- Toca el micrófono y di «Abre WhatsApp», «Entra a WhatsApp», «Abre la cámara», «Devuélvete», «Sal de aquí», «Léeme la pantalla», «Repite lo que dijiste» o «Ayuda». Tras hablar, el asistente escucha otra vez. Tocar durante una operación la interrumpe. Si deja de escuchar, vuelve a tocar.
+- Con la lista de conversaciones visible, di «Quiero hablar con María». Si aparecen María Rodríguez y María López, responde «López», «la segunda», «María López» o «ninguna» en 30 segundos. Solo se usan etiquetas visibles. No lee la agenda, deduce parentescos ni distingue dos nombres completos idénticos. Si hay más de tres opciones, concreta el nombre.
+- «Pulsa Enviar» activa un botón existente. Confirma con «sí» o «confirmo» en 20 segundos; «cancela» descarta la operación. Se pide confirmación para todos los clics genéricos, incluidos enviar, eliminar, llamar, compartir o comprar. No redacta mensajes ni marca números. La selección de chat usa un control visible identificado por el nombre. Android no garantiza que una etiqueta describa fielmente el efecto del control.
+- Kotlin bloquea por términos de riesgo operaciones financieras, credenciales, códigos y cambios críticos. Omite campos editables y protege pantallas con campos de contraseña. Estas heurísticas pueden bloquear pantallas legítimas o desconocer controles personalizados. No usar para banca ni autenticación. Revisa los permisos y prueba en aplicaciones de confianza, con acompañamiento.
 
-class H(BaseHTTPRequestHandler):
-    def do_POST(self):
-        body = {"choices":[{"message":{"content": json.dumps(
-            {"say":"Voy a volver atrás","action":"back","target":"","needs_confirmation":False}
-        )}}]}
-        data = json.dumps(body).encode()
-        self.send_response(200)
-        self.send_header("Content-Type","application/json")
-        self.send_header("Content-Length",str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-    def log_message(self,*a): pass
+## Proveedores y privacidad
 
-HTTPServer(("0.0.0.0", 8000), H).serve_forever()
+Se conserva OpenCode Go (`https://opencode.ai/inference/go/openai/v1`, `deepseek-v4-pro`, clave y sesión existentes). También hay perfiles para Ollama (`11434/v1`), LM Studio (`1234/v1`), servidor local y personalizado. Se usa `GET /models` y `POST /chat/completions`. HTTP solo en loopback; para servidores externos usa HTTPS. No hay redirecciones ni conmutación automática de proveedor.
+
+**Solo local** restringe las solicitudes del asistente al teléfono y exige motores de voz locales. No controla la red de otras apps ni del servidor que instales. Fuera de este modo, el proveedor configurado recibe las órdenes no resueltas. Para usar el reconocedor del sistema en Android 8–11 o cuando falte voz local, autoriza **Permitir voz del sistema con red**. Las explicaciones («Explícame la pantalla») también envían hasta 900 caracteres visibles, que podrían contener datos personales. La lectura literal no consulta al modelo. Las claves se guardan en preferencias privadas sin cifrado adicional; se desactiva la copia de seguridad. No se registran órdenes ni pantallas.
+
+## Arquitectura
+
+- `FloatingMicService` coordina turnos, cancelación y ciclo de vida. `SpeechManager` separa reconocimiento y síntesis, descartando callbacks antiguos.
+- `AgentOrchestrator` mantiene `ConversationState`. `LocalCommandProcessor` resuelve comandos frecuentes antes de `LlmProvider`. `LlmClient` comparte OkHttp, serializa peticiones, intenta JSON Schema y reintenta sin él ante HTTP 400/422/501. No envía historial. Las explicaciones disponen de al menos 192 tokens.
+- `IntentParser` acepta JSON estricto: `open_app`, `open_chat`, `click` con `target`; `back`, `home`, `read_screen`, `unknown`; `clarify` con `message`. Ejemplo: `{"intent":"open_chat","target":"María"}`. Se descarta el antiguo contrato `say/action` para evitar órdenes contradictorias. Las aclaraciones y explicaciones solo producen voz.
+- `ActionValidator`, `ContactResolver` y `SafetyManager` contrastan la orden, las opciones y el riesgo. `VoiceAgentService` vuelve a comprobar ventana, contenido, posición y nodo antes de actuar. El recorrido se limita a 220 nodos; una lectura incompleta impide pulsaciones. No hay inferencia por evento, JNI ni ejecución de secuencias autónomas.
+
+## Compilar y verificar
+
+En [GitHub Actions → Build APK](https://github.com/jarl1409/agente-voz-kotlin/actions/workflows/build.yml), abre la ejecución del commit deseado y descarga **app-debug** desde el resumen. Inicia sesión en GitHub y extrae `app-debug.apk` del ZIP. Cada push a `main` ejecuta las pruebas y genera el APK si pasan. También puedes usar **Run workflow**.
+
+JDK 17, Gradle 8.7, Android SDK 34 y Build Tools 34.0.0. Configura `ANDROID_HOME` o `local.properties`. El repositorio no incluye wrapper.
+
+```sh
+gradle testDebugUnitTest assembleDebug
 ```
 
-En la app pon como URL base `http://<IP-de-tu-PC>:8000` y cualquier API key.
+APK: `app/build/outputs/apk/debug/app-debug.apk`. Informe: `app/build/reports/tests/testDebugUnitTest/index.html`. Las pruebas JVM usan un teléfono simulado y un servidor HTTP de loopback.
 
-## Nota Android 13+ (servicio en primer plano)
-`FloatingMicService` usa `foregroundServiceType="microphone"` porque el STT
-necesita el micrófono. Algunos fabricantes restringen este tipo; en ese caso
-cambia el tipo a `dataSync` en el AndroidManifest y revisa los permisos de
-notificaciones (`POST_NOTIFICATIONS`).
+**Actualizar diagnóstico** muestra contadores del proceso, última latencia del modelo, tokens si están disponibles y velocidad solo cuando el servidor informa `timings.predicted_per_second`. El tiempo de procesamiento excluye voz y espera de transición. Para validar en el S23, prueba en modo avión, mide comandos fríos y calientes, comprueba que no sube el contador de consultas para órdenes locales, cambia la pantalla antes de confirmar y verifica cancelación, eco, batería y memoria. Los objetivos de 100 ms y 10–30 tokens requieren medición real.
